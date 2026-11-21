@@ -11,9 +11,14 @@ from .container_audit import AuditReport, audit_directory_local, run_container_a
 from .context_compactor import ContextCompactor, DoomLoopDetector
 from .mcp_supervisor import MCPClient, MCPSupervisor
 from .model_client import ModelClient, ModelProfile, StreamReply, detect_profile
-from .protocol_bridge import Session, WorkspaceTools, run_server
+from .protocol_bridge import (
+    Session,
+    WorkspaceTools,
+    estimate_call_cost_usd,
+    run_server,
+)
 
-__version__ = "0.1.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "AuditReport",
@@ -31,6 +36,7 @@ __all__ = [
     "WorkspaceTools",
     "audit_directory_local",
     "detect_profile",
+    "estimate_call_cost_usd",
     "run_container_audit",
     "run_server",
     "solve",

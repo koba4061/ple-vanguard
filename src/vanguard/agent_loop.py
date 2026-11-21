@@ -35,6 +35,7 @@ from .context_compactor import (
     DoomLoopDetector,
     merge_adjacent_users,
 )
+from .eng_toolkit import ENG_TOOLKIT_SOURCE
 from .mcp_supervisor import MCPSupervisor
 from .model_client import ContextOverflowError, ModelClient, OutOfTimeError
 from .prompts import (
@@ -636,6 +637,16 @@ class VanguardAgent:
 
         if self.enable_baseline_snapshot:
             self.baseline_snapshot = await self._capture_baseline_snapshot()
+            try:
+                await self.session.write_file(
+                    f"{self.scratch_root}/eng_toolkit.py",
+                    ENG_TOOLKIT_SOURCE,
+                    append=False,
+                )
+            except Cancelled:
+                raise
+            except TaskError:
+                pass
 
         mcp_summary = self.mcp_supervisor.directory_summary()
         tools = self.build_tools()
