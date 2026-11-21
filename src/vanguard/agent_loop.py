@@ -39,6 +39,8 @@ from .eng_toolkit import ENG_TOOLKIT_SOURCE
 from .mcp_supervisor import MCPSupervisor
 from .model_client import ContextOverflowError, ModelClient, OutOfTimeError
 from .prompts import (
+    DELIVERABLE_CHECKPOINT_NUDGE,
+    EMERGENCY_PACKAGE_PROMPT,
     STATIC_SYSTEM_PROMPT,
     THINKING_EXHAUSTED_NUDGE,
     WRAP_UP_PROMPT,
@@ -57,8 +59,9 @@ from .protocol_bridge import (
 DEFAULT_FINISH_MARGIN_SEC = 240.0
 DEFAULT_VERIFY_MAX_ROUNDS = 1
 DEFAULT_CHALLENGER_MIN_SEC = 420.0
-DEFAULT_MAX_TURNS = 36
-DEFAULT_MAX_TASK_COST_USD = 1.25
+DEFAULT_MAX_TURNS = 64
+DEFAULT_WRAP_UP_TOOL_TURNS = 5
+DEFAULT_MAX_TASK_COST_USD = 1.50
 SHORT_TASK_AUDIT_THRESHOLD_SEC = 120.0
 
 _FORBIDDEN_APPS_DATA_RE = re.compile(r"/app/tools/\.apps_data\b")
@@ -159,6 +162,7 @@ class VanguardAgent:
         verify_max_rounds: int | None = None,
         challenger_min_time_sec: float | None = None,
         max_turns: int | None = None,
+        wrap_up_tool_turns: int | None = None,
         max_task_cost_usd: float | None = None,
         enable_baseline_snapshot: bool | None = None,
         enable_auto_audit: bool | None = None,
@@ -234,6 +238,19 @@ class VanguardAgent:
         self.enable_auto_audit: bool = (
             is_full_task if enable_auto_audit is None else bool(enable_auto_audit)
         )
+        if wrap_up_tool_turns is not None:
+            self.wrap_up_tool_turns: int = max(0, int(wrap_up_tool_turns))
+        elif not self.enable_auto_audit:
+            self.wrap_up_tool_turns = 0
+        else:
+            self.wrap_up_tool_turns = max(
+                0,
+                int(
+                    os.environ.get(
+                        "WRAP_UP_TOOL_TURNS", str(DEFAULT_WRAP_UP_TOOL_TURNS)
+                    )
+                ),
+            )
 
         self.workspace_tools = WorkspaceTools(
             session, log_dir=f"{self.scratch_root}/logs"
@@ -256,6 +273,8 @@ class VanguardAgent:
 
         self.baseline_snapshot: list[str] | None = None
         self.mutated_workspace: bool = False
+        self.mutated_mcp: bool = False
+        self._deliverable_checkpoint_fired: bool = False
         self.last_audit_report: AuditReport | None = None
         self._pending_committed_summary: str = ""
 
@@ -269,23 +288,29 @@ class VanguardAgent:
         combined.sort(key=lambda t: str((t.get("function") or {}).get("name", "")))
         return combined
 
-    async def _capture_baseline_snapshot(self) -> list[str] | None:
-        """Captures initial workspace file paths & sizes + prepares `scratch_root`."""
+    def _build_baseline_snapshot_script(self) -> str:
+        """Builds pure multi-line Python script for baseline workspace snapshotting."""
         work_str = self.session.workdir or "/"
-        py_code = (
-            "import os, pathlib; "
-            f"sroot = {self.scratch_root!r}; "
-            "for sub in ('logs', 'renders', 'recalc'): "
-            "pathlib.Path(sroot + '/' + sub).mkdir(parents=True, exist_ok=True); "
-            f"roots = [{work_str!r}, '/filesystem', '/app/files']; "
-            "seen = set(); count = 0\n"
+        return (
+            "import os, pathlib\n"
+            f"sroot = {self.scratch_root!r}\n"
+            "for sub in ('logs', 'renders', 'recalc', 'extracted'):\n"
+            "  pathlib.Path(sroot + '/' + sub).mkdir(parents=True, exist_ok=True)\n"
+            "roots = []\n"
+            f"for cand in ({work_str!r}, '/filesystem', '/app/files', '/app/output'):\n"
+            "  if cand and cand not in roots:\n"
+            "    roots.append(cand)\n"
+            "seen = set()\n"
+            "count = 0\n"
             "for r in roots:\n"
-            "  if not os.path.isdir(r): continue\n"
+            "  if not os.path.isdir(r):\n"
+            "    continue\n"
             "  for dp, dns, fns in os.walk(r, followlinks=False):\n"
             "    dns[:] = [d for d in dns if d not in {'.git','__pycache__','node_modules','.venv','venv','_vanguard','.apps_data'}]\n"
             "    for fn in fns:\n"
             "      fp = os.path.abspath(os.path.join(dp, fn))\n"
-            "      if fp in seen: continue\n"
+            "      if fp in seen:\n"
+            "        continue\n"
             "      seen.add(fp)\n"
             "      try:\n"
             "        sz = os.lstat(fp).st_size\n"
@@ -293,9 +318,15 @@ class VanguardAgent:
             "        count += 1\n"
             "      except OSError:\n"
             "        pass\n"
-            "      if count >= 6000: break\n"
-            "    if count >= 6000: break"
+            "      if count >= 6000:\n"
+            "        break\n"
+            "    if count >= 6000:\n"
+            "      break\n"
         )
+
+    async def _capture_baseline_snapshot(self) -> list[str] | None:
+        """Captures initial workspace file paths & sizes + prepares `scratch_root`."""
+        py_code = self._build_baseline_snapshot_script()
         cmd = f"python3 -c {shlex.quote(py_code)}"
         try:
             res = await self.session.exec(cmd, timeout_sec=20)
@@ -485,6 +516,8 @@ class VanguardAgent:
                     "conclude your response now to run final verification."
                 )
         elif self.mcp_supervisor.owns_tool(name):
+            if name != "mcp_search" and name != "mcp_find":
+                self.mutated_mcp = True
             raw_mcp = await self.mcp_supervisor.execute_tool(name, args)
             output = adapt_multimodal_output(
                 raw_mcp, supports_vision=self.model_client.profile.supports_vision
@@ -579,22 +612,141 @@ class VanguardAgent:
                 )
         raise RuntimeError("unreachable overflow loop")
 
+    async def _maybe_inject_deliverable_checkpoint(
+        self, turn_idx: int, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Fires a one-time mid-budget nudge if zero deliverables exist on disk yet."""
+        if (
+            self._deliverable_checkpoint_fired
+            or not self.enable_auto_audit
+            or self.baseline_snapshot is None
+        ):
+            return messages
+
+        turn_trigger = turn_idx >= max(8, self.max_turns // 3)
+        cost_trigger = (
+            self.max_task_cost_usd > 0.0
+            and self.session.estimated_cost_usd >= self.max_task_cost_usd * 0.45
+        )
+        if not (turn_trigger or cost_trigger):
+            return messages
+
+        self._deliverable_checkpoint_fired = True
+        try:
+            quick_report = await self._run_audit_gate(render_visuals=False)
+        except Cancelled:
+            raise
+        except Exception:
+            return messages
+
+        has_non_zero_file = any(
+            int(f.get("size_bytes", 0) or 0) > 0 for f in quick_report.files
+        )
+        if has_non_zero_file or self.mutated_mcp:
+            return messages
+
+        await self.session.log(
+            f"agent_loop: deliverable-first checkpoint triggered at turn {turn_idx + 1} "
+            f"(cost=${self.session.estimated_cost_usd:.4f}, 0 deliverables on disk)"
+        )
+        return merge_adjacent_users(
+            [*messages, {"role": "user", "content": DELIVERABLE_CHECKPOINT_NUDGE}]
+        )
+
     async def _wrap_up_before_deadline(
-        self, messages: list[dict[str, Any]]
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None = None,
     ) -> str:
-        """Requests a concise final engineering synthesis when remaining time enters wrap-up window."""
+        """Executes emergency tool-enabled deliverable packaging (if configured) then final wrap-up."""
         existing = str(self.session.effective_final_message).strip()
         left = self.session.time_left()
         if left is not None and left <= 4.0:
             return existing or "Task stopped at time limit."
 
         await self.session.log(
-            f"agent_loop: entering deadline wrap-up (time_left={left:.1f}s)"
+            f"agent_loop: entering deadline wrap-up (time_left={left:.1f}s, emergency_tool_turns={self.wrap_up_tool_turns})"
             if left is not None
-            else "agent_loop: entering wrap-up"
+            else f"agent_loop: entering wrap-up (emergency_tool_turns={self.wrap_up_tool_turns})"
         )
+
+        work_msgs = list(messages)
+        if (
+            self.wrap_up_tool_turns > 0
+            and tools
+            and (left is None or left > 20.0)
+        ):
+            work_msgs = merge_adjacent_users(
+                [*work_msgs, {"role": "user", "content": EMERGENCY_PACKAGE_PROMPT}]
+            )
+            for _em_turn in range(self.wrap_up_tool_turns):
+                if self.session.cancelled.is_set():
+                    raise Cancelled(self.session.cancel_reason or "cancelled")
+                rem_em = self.session.time_left()
+                if rem_em is not None and rem_em <= 12.0:
+                    break
+                try:
+                    if self.compactor.should_compact(
+                        work_msgs,
+                        tools=tools,
+                        reported_prompt_tokens=self.model_client.last_prompt_tokens,
+                    ):
+                        work_msgs = await self.compactor.compact(
+                            work_msgs, force=True, reserve_sec=10.0
+                        )
+                    em_reply, work_msgs = await self._complete_with_overflow_recovery(
+                        work_msgs,
+                        tools=tools,
+                        tool_choice="auto",
+                        enable_cache=True,
+                        reserve_sec=8.0,
+                    )
+                except (
+                    OutOfTimeError,
+                    asyncio.TimeoutError,
+                    openai.OpenAIError,
+                ) as exc:
+                    await self.session.log(
+                        f"agent_loop: emergency packaging LLM call ended ({type(exc).__name__})"
+                    )
+                    break
+
+                if em_reply.thinking_exhausted:
+                    work_msgs.append(em_reply.to_message())
+                    work_msgs = merge_adjacent_users(
+                        [*work_msgs, {"role": "user", "content": THINKING_EXHAUSTED_NUDGE}]
+                    )
+                    continue
+
+                work_msgs.append(em_reply.to_message())
+                if em_reply.calls:
+                    if em_reply.visible_text and not self.session.draft_final_message:
+                        self.session.draft_final_message = em_reply.visible_text
+                    only_commit = (
+                        len(em_reply.calls) == 1
+                        and em_reply.calls[0].get("name") == "commit_final_summary"
+                        and em_reply.calls[0].get("parse_error") is None
+                    )
+                    em_tool_msgs, _ = await self._execute_turn_calls(em_reply.calls)
+                    work_msgs.extend(em_tool_msgs)
+                    if only_commit and self._pending_committed_summary:
+                        self.session.draft_final_message = self._pending_committed_summary
+                        return self._pending_committed_summary
+                    continue
+
+                em_text = (em_reply.visible_text or em_reply.text or "").strip()
+                if self._pending_committed_summary and (
+                    not em_text or len(em_text) < len(self._pending_committed_summary)
+                ):
+                    em_text = self._pending_committed_summary
+                if em_text:
+                    self.session.draft_final_message = em_text
+                    return em_text
+                break
+
         wrap_msgs = merge_adjacent_users(
-            [*messages, {"role": "user", "content": WRAP_UP_PROMPT}]
+            [*work_msgs, {"role": "user", "content": WRAP_UP_PROMPT}]
         )
         try:
             if self.compactor.should_compact(
@@ -616,6 +768,10 @@ class VanguardAgent:
                 deadline_sec=wrap_deadline,
             )
             text = (reply.visible_text or reply.text or "").strip()
+            if self._pending_committed_summary and (
+                not text or len(text) < len(self._pending_committed_summary)
+            ):
+                text = self._pending_committed_summary
             if text:
                 self.session.draft_final_message = text
                 return text
@@ -673,7 +829,7 @@ class VanguardAgent:
 
             left = self.session.time_left()
             if left is not None and left <= self.finish_margin_sec:
-                return await self._wrap_up_before_deadline(messages)
+                return await self._wrap_up_before_deadline(messages, tools=tools)
 
             if (
                 self.max_task_cost_usd > 0.0
@@ -683,9 +839,10 @@ class VanguardAgent:
                     f"agent_loop: cost cap reached (${self.session.estimated_cost_usd:.4f} "
                     f">= ${self.max_task_cost_usd:.2f}); wrapping up cleanly"
                 )
-                return await self._wrap_up_before_deadline(messages)
+                return await self._wrap_up_before_deadline(messages, tools=tools)
 
             self.doom_detector.advance_turn()
+            messages = await self._maybe_inject_deliverable_checkpoint(_turn, messages)
 
             if self.compactor.should_compact(
                 messages,
@@ -707,7 +864,7 @@ class VanguardAgent:
                     reserve_sec=self.finish_margin_sec,
                 )
             except OutOfTimeError:
-                return await self._wrap_up_before_deadline(messages)
+                return await self._wrap_up_before_deadline(messages, tools=tools)
 
             if reply.thinking_exhausted:
                 consecutive_thinking_exhausted += 1
@@ -715,7 +872,7 @@ class VanguardAgent:
                     f"agent_loop: thinking exhausted output limit (streak={consecutive_thinking_exhausted})"
                 )
                 if consecutive_thinking_exhausted >= 3:
-                    return await self._wrap_up_before_deadline(messages)
+                    return await self._wrap_up_before_deadline(messages, tools=tools)
                 messages.append(reply.to_message())
                 messages = merge_adjacent_users(
                     [
@@ -782,6 +939,17 @@ class VanguardAgent:
 
             if can_verify and (self.enable_auto_audit or self.mutated_workspace):
                 audit_report = await self._run_audit_gate(render_visuals=True)
+                if (
+                    not self.mcp_supervisor.has_tools
+                    and self.baseline_snapshot is not None
+                    and len(audit_report.files) == 0
+                ):
+                    audit_report.critical_errors.append(
+                        "Zero deliverable files created or modified in the workspace/output "
+                        "directories relative to baseline snapshot. Write all required "
+                        "deliverables (e.g. output/submission.zip or required output files) to disk."
+                    )
+                    audit_report.ok = False
                 if not audit_report.ok:
                     verify_rounds_used += 1
                     self._pending_committed_summary = ""
@@ -851,8 +1019,8 @@ class VanguardAgent:
             self.session.draft_final_message = final_answer
             return final_answer
 
-        # Turn cap reached: wrap up cleanly
-        return await self._wrap_up_before_deadline(messages)
+        # Turn cap reached: wrap up cleanly (including emergency deliverable packaging window)
+        return await self._wrap_up_before_deadline(messages, tools=tools)
 
 
 async def solve(

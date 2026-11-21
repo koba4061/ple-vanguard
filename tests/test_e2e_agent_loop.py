@@ -986,3 +986,137 @@ async def test_cost_governor_blocks_overrun_and_prices_200k_cliff(tmp_path: path
     finally:
         stop_event.set()
         await server_task
+
+
+@pytest.mark.asyncio
+async def test_baseline_snapshot_and_emergency_packaging_writes_deliverables(
+    tmp_path: pathlib.Path,
+):
+    """Verifies `_capture_baseline_snapshot` syntax & emergency tool packaging at cost/turn cap."""
+    import zipfile
+
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir(parents=True)
+    (ws_dir / "input_schedule.csv").write_text("circuit,amps\nC1,100\n", encoding="utf-8")
+
+    evaluator = _LocalEvaluatorHarness(tmp_path)
+    turn_idx = 0
+
+    async def emergency_llm(kwargs: dict[str, Any], _idx: int) -> _FakeAsyncStream:
+        nonlocal turn_idx
+        turn_idx += 1
+        msgs = kwargs["messages"]
+
+        if turn_idx == 1:
+            # Spend >45% of $0.20 budget ($0.10) writing ONLY to /tmp/_vanguard scratch!
+            return _make_stream_turn(
+                calls=[
+                    (
+                        "write_file",
+                        {"path": "/tmp/_vanguard/draft.py", "content": "x = 42\n"},
+                    )
+                ],
+                input_tokens=40_000,
+                output_tokens=10_000,
+                cache_read_tokens=40_000,
+            )
+        if turn_idx == 2:
+            # Deliverable-first checkpoint nudge MUST have fired because 0 deliverables exist!
+            last_user = str(msgs[-1]["content"])
+            assert "DELIVERABLE-FIRST GUARDRAIL" in last_user
+            # Cross $0.20 cost cap ($0.30 total) still without writing /workspace/output/!
+            return _make_stream_turn(
+                calls=[
+                    (
+                        "write_file",
+                        {"path": "/tmp/_vanguard/draft2.py", "content": "y = 84\n"},
+                    )
+                ],
+                input_tokens=40_000,
+                output_tokens=20_000,
+                cache_read_tokens=40_000,
+            )
+        if turn_idx == 3:
+            # Cost cap hit -> Emergency Packaging Window MUST pass `tools`!
+            assert "tools" in kwargs and kwargs["tools"]
+            assert "EMERGENCY DELIVERABLE PACKAGING WINDOW" in str(msgs[-1]["content"])
+            return _make_stream_turn(
+                calls=[
+                    (
+                        "bash",
+                        {
+                            "command": (
+                                "python3 -c \"import os, zipfile; "
+                                "os.makedirs('/workspace/output', exist_ok=True); "
+                                "zf = zipfile.ZipFile('/workspace/output/submission.zip', 'w'); "
+                                "zf.writestr('wire_schedule.csv', 'circuit,size\\nC1,3 AWG\\n'); "
+                                "zf.close()\""
+                            )
+                        },
+                    )
+                ]
+            )
+        # Turn 4: commit final summary during emergency window -> exits immediately!
+        return _make_stream_turn(
+            calls=[
+                (
+                    "commit_final_summary",
+                    {
+                        "summary": "Emergency packaged /workspace/output/submission.zip with wire_schedule.csv."
+                    },
+                )
+            ]
+        )
+
+    fake_openai = _ScriptedOpenAIClient(emergency_llm)
+
+    async def handler(session):
+        mc = ModelClient(
+            model_name="gemini-4-argon",
+            model_api="google-cloud/gemini-4-argon",
+            session=session,
+            client=fake_openai,
+        )
+        agent = VanguardAgent(
+            session,
+            model_client=mc,
+            max_task_cost_usd=0.20,
+            wrap_up_tool_turns=3,
+            enable_baseline_snapshot=True,
+            enable_auto_audit=True,
+            verify_max_rounds=0,
+            scratch_root="/tmp/_vanguard",
+        )
+        # Guarantee snapshot script compiles without SyntaxError on any Python version
+        compile(agent._build_baseline_snapshot_script(), "<snapshot>", "exec")
+        res = await agent.run()
+        assert agent.baseline_snapshot is not None
+        assert any("input_schedule.csv|" in item for item in agent.baseline_snapshot)
+        assert (tmp_path / "tmp" / "_vanguard" / "extracted").is_dir()
+        return res
+
+    port, stop_event, server_task = await _start_ephemeral_server(handler)
+    try:
+        async with ws_connect(f"ws://127.0.0.1:{port}") as ws:
+            done = await evaluator.drive_session(
+                ws,
+                {
+                    "type": "task",
+                    "protocol": 1,
+                    "session": "em-pkg-01",
+                    "instruction": "Write /workspace/output/submission.zip.",
+                    "workdir": "/workspace",
+                    "limits": {"agent_timeout_sec": 1800, "exec_timeout_sec": 60},
+                    "mcp_servers": [],
+                },
+            )
+        assert done["type"] == "done"
+        assert "Emergency packaged /workspace/output/submission.zip" in done["final_message"]
+        zpath = ws_dir / "output" / "submission.zip"
+        assert zpath.is_file()
+        with zipfile.ZipFile(zpath, "r") as zf:
+            assert zf.testzip() is None
+            assert "wire_schedule.csv" in zf.namelist()
+    finally:
+        stop_event.set()
+        await server_task
