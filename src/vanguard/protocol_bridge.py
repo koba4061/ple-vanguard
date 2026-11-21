@@ -98,6 +98,45 @@ def nonneg_token_int(value: Any) -> int:
     return min(max(0, iv), MAX_TOKEN_COUNT)
 
 
+def estimate_call_cost_usd(
+    model: str,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cache_read_tokens: int = 0,
+) -> float:
+    """Estimates Vertex AI USD spend for one LLM call (including >200k tier cliffs)."""
+    in_tok = nonneg_token_int(input_tokens)
+    out_tok = nonneg_token_int(output_tokens)
+    cached = min(in_tok, nonneg_token_int(cache_read_tokens))
+    uncached = max(0, in_tok - cached)
+    ident = (model or "").lower()
+
+    if "claude" in ident:
+        in_rate, cache_rate, out_rate = 4.00, 0.40, 20.00
+    elif "gemini-3.8-flash" in ident or "flash" in ident:
+        in_rate, cache_rate, out_rate = 0.75, 0.075, 3.75
+    elif "gemini" in ident:
+        # Gemini 4 Argon / 3.1 Pro: >200k context doubles input & output pricing
+        tier_mult = 2.0 if in_tok > 200_000 else 1.0
+        in_rate = 2.00 * tier_mult
+        cache_rate = 0.10 * tier_mult
+        out_rate = 10.00 * tier_mult
+    elif "glm" in ident:
+        in_rate, cache_rate, out_rate = 1.40, 0.28, 4.40
+    elif "gemma" in ident:
+        in_rate, cache_rate, out_rate = 0.15, 0.015, 0.60
+    elif "gpt-oss" in ident:
+        in_rate, cache_rate, out_rate = 0.09, 0.02, 0.36
+    elif "llama" in ident:
+        in_rate, cache_rate, out_rate = 0.35, 0.10, 1.15
+    else:
+        in_rate, cache_rate, out_rate = 2.00, 0.20, 10.00
+
+    return (
+        uncached * in_rate + cached * cache_rate + out_tok * out_rate
+    ) / 1_000_000.0
+
+
 def time_share(
     left: float | None, reserve: float, fraction: float = 0.25
 ) -> float | None:
@@ -287,6 +326,7 @@ class Session:
         self.total_input_tokens: int = 0
         self.total_output_tokens: int = 0
         self.total_cache_read_tokens: int = 0
+        self.estimated_cost_usd: float = 0.0
         self.model_calls: int = 0
 
         self._ids = itertools.count(1)
@@ -520,6 +560,9 @@ class Session:
         self.total_input_tokens += in_tok
         self.total_output_tokens += out_tok
         self.total_cache_read_tokens += cache_tok
+        self.estimated_cost_usd += estimate_call_cost_usd(
+            str(model or ""), in_tok, out_tok, cache_tok
+        )
         self.model_calls += 1
         with contextlib.suppress(ConnectionClosed):
             await self.send(

@@ -630,6 +630,7 @@ async def test_full_e2e_two_gate_verification_and_mcp_guard(
             model_client=mc,
             enable_baseline_snapshot=True,
             enable_auto_audit=True,
+            verify_max_rounds=2,
             challenger_min_time_sec=60.0,
             scratch_root=scratch_posix,
         )
@@ -907,6 +908,81 @@ async def test_context_overflow_recovery_in_agent_loop(tmp_path: pathlib.Path):
             )
         assert done["type"] == "done"
         assert "125.0 kVA at 480 V" in done["final_message"]
+    finally:
+        stop_event.set()
+        await server_task
+
+
+@pytest.mark.asyncio
+async def test_cost_governor_blocks_overrun_and_prices_200k_cliff(tmp_path: pathlib.Path):
+    """Verifies Vertex AI <200k vs >200k cost math and MAX_TASK_COST_USD clean wrap-up."""
+    from vanguard.protocol_bridge import estimate_call_cost_usd
+
+    # <= 200k on gemini-4-argon: 100k cached ($0.10/1M = $0.01) + 10k out ($10/1M = $0.10) = $0.11
+    c_low = estimate_call_cost_usd("gemini-4-argon", 100_000, 10_000, 100_000)
+    assert abs(c_low - 0.11) < 1e-6
+    # > 200k on gemini-4-argon doubles rates -> 2x
+    c_high = estimate_call_cost_usd("gemini-4-argon", 250_000, 10_000, 250_000)
+    assert abs(c_high - (0.25 * 0.20 + 0.01 * 20.0)) < 1e-6
+
+    evaluator = _LocalEvaluatorHarness(tmp_path)
+    turn_idx = 0
+
+    async def expensive_llm(kwargs: dict[str, Any], _idx: int) -> _FakeAsyncStream:
+        nonlocal turn_idx
+        turn_idx += 1
+        if turn_idx == 1:
+            # Costs $0.30 (30k output tokens @ $10/1M), crossing max_task_cost_usd=$0.20!
+            return _make_stream_turn(
+                calls=[("write_file", {"path": "/workspace/calc.txt", "content": "ok"})],
+                input_tokens=50_000,
+                output_tokens=30_000,
+                cache_read_tokens=50_000,
+            )
+        # Turn 2 MUST be the wrap-up call (no tools passed!) rather than another tool turn!
+        assert "tools" not in kwargs
+        return _make_stream_turn(
+            text="Wrapped up cleanly at cost cap: /workspace/calc.txt verified.",
+            input_tokens=5_000,
+            output_tokens=200,
+            cache_read_tokens=4_000,
+        )
+
+    fake_openai = _ScriptedOpenAIClient(expensive_llm)
+
+    async def handler(session):
+        mc = ModelClient(
+            model_name="gemini-4-argon",
+            model_api="google-cloud/gemini-4-argon",
+            session=session,
+            client=fake_openai,
+        )
+        return await solve(
+            session,
+            model_client=mc,
+            max_task_cost_usd=0.20,
+            enable_baseline_snapshot=False,
+            enable_auto_audit=False,
+        )
+
+    port, stop_event, server_task = await _start_ephemeral_server(handler)
+    try:
+        async with ws_connect(f"ws://127.0.0.1:{port}") as ws:
+            done = await evaluator.drive_session(
+                ws,
+                {
+                    "type": "task",
+                    "protocol": 1,
+                    "session": "cost-cap-01",
+                    "instruction": "Run bounded cost test.",
+                    "workdir": "/workspace",
+                    "limits": {"agent_timeout_sec": 600, "exec_timeout_sec": 60},
+                    "mcp_servers": [],
+                },
+            )
+        assert done["type"] == "done"
+        assert "Wrapped up cleanly at cost cap" in done["final_message"]
+        assert turn_idx == 2
     finally:
         stop_event.set()
         await server_task

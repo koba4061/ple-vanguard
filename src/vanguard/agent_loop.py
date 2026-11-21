@@ -54,9 +54,10 @@ from .protocol_bridge import (
 )
 
 DEFAULT_FINISH_MARGIN_SEC = 240.0
-DEFAULT_VERIFY_MAX_ROUNDS = 2
+DEFAULT_VERIFY_MAX_ROUNDS = 1
 DEFAULT_CHALLENGER_MIN_SEC = 420.0
-DEFAULT_MAX_TURNS = 160
+DEFAULT_MAX_TURNS = 36
+DEFAULT_MAX_TASK_COST_USD = 1.25
 SHORT_TASK_AUDIT_THRESHOLD_SEC = 120.0
 
 _FORBIDDEN_APPS_DATA_RE = re.compile(r"/app/tools/\.apps_data\b")
@@ -157,6 +158,7 @@ class VanguardAgent:
         verify_max_rounds: int | None = None,
         challenger_min_time_sec: float | None = None,
         max_turns: int | None = None,
+        max_task_cost_usd: float | None = None,
         enable_baseline_snapshot: bool | None = None,
         enable_auto_audit: bool | None = None,
         scratch_root: str | None = None,
@@ -206,6 +208,16 @@ class VanguardAgent:
                 max_turns
                 if max_turns is not None
                 else os.environ.get("MAX_AGENT_TURNS", str(DEFAULT_MAX_TURNS))
+            ),
+        )
+        self.max_task_cost_usd: float = max(
+            0.0,
+            float(
+                max_task_cost_usd
+                if max_task_cost_usd is not None
+                else os.environ.get(
+                    "MAX_TASK_COST_USD", str(DEFAULT_MAX_TASK_COST_USD)
+                )
             ),
         )
 
@@ -652,6 +664,16 @@ class VanguardAgent:
             if left is not None and left <= self.finish_margin_sec:
                 return await self._wrap_up_before_deadline(messages)
 
+            if (
+                self.max_task_cost_usd > 0.0
+                and self.session.estimated_cost_usd >= self.max_task_cost_usd
+            ):
+                await self.session.log(
+                    f"agent_loop: cost cap reached (${self.session.estimated_cost_usd:.4f} "
+                    f">= ${self.max_task_cost_usd:.2f}); wrapping up cleanly"
+                )
+                return await self._wrap_up_before_deadline(messages)
+
             self.doom_detector.advance_turn()
 
             if self.compactor.should_compact(
@@ -771,7 +793,10 @@ class VanguardAgent:
             else:
                 audit_report = self.last_audit_report
 
-            if can_verify:
+            if can_verify and (
+                self.max_task_cost_usd <= 0.0
+                or self.session.estimated_cost_usd < self.max_task_cost_usd * 0.80
+            ):
                 verdict = await self.challenger.verify(
                     instruction=self.session.instruction,
                     candidate_summary=candidate_summary,

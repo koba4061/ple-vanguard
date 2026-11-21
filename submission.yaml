@@ -1,11 +1,13 @@
 name: ple-vanguard
-model_api: google-cloud/claude-opus-5-5
+model_api: google-cloud/gemini-4-argon
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  MAX_OUTPUT_TOKENS: "32000"
-  COMPACT_AT_TOKENS: "180000"
-  VERIFY_MAX_ROUNDS: "2"
+  MAX_OUTPUT_TOKENS: "24576"
+  COMPACT_AT_TOKENS: "95000"
+  VERIFY_MAX_ROUNDS: "1"
+  MAX_AGENT_TURNS: "36"
+  MAX_TASK_COST_USD: "1.25"
   FINISH_MARGIN_SEC: "240"

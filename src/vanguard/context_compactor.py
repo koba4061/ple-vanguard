@@ -32,7 +32,7 @@ import openai
 
 from .model_client import OutOfTimeError
 
-DEFAULT_COMPACT_AT_TOKENS = 180_000
+DEFAULT_COMPACT_AT_TOKENS = 95_000
 MIN_LLM_COMPACT_SEC = 8.0
 UNREAD_MIN_KEEP_CHARS = 800
 
