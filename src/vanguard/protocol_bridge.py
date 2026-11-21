@@ -1,0 +1,1160 @@
+# Copyright 2026 PLE-Vanguard Authors
+# Licensed under the Apache License, Version 2.0
+
+"""PLEBench v1 WebSocket serve protocol bridge, Session, and WorkspaceTools.
+
+Implements:
+- Concurrency-bounded WebSocket v1 `Session` (`MAX_IN_FLIGHT = 6`, safely below
+  the evaluator's 8-request hard limit).
+- Non-ASCII UTF-8 JSON framing (`ensure_ascii=False`) with strict 16 MiB UTF-8
+  byte-length enforcement.
+- Protected final deliverable summary (`verified_final_message` vs
+  `draft_final_message`) so transient tool narration never overwrites a verified
+  engineering conclusion.
+- Fast `< 7.5s` cancel unwinding (well inside the evaluator's 10s
+  `CANCEL_GRACE_SEC`) and cross-platform `SIGTERM`/`SIGINT` handling.
+- Multimodal, paged, CRLF-tolerant, and log-offloading `WorkspaceTools`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import itertools
+import json
+import math
+import os
+import posixpath
+import signal
+import sys
+import time
+import urllib.parse
+from typing import Any, Awaitable, Callable
+
+from websockets.asyncio.server import serve as _ws_serve
+from websockets.exceptions import ConnectionClosed
+
+MAX_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB protocol frame cap
+MAX_HTTP_BYTES = 10_000_000
+MAX_WRITE_BYTES = 10_000_000
+WRITE_CHUNK_BYTES = 4 * 1024 * 1024  # 4 MiB chunked writes
+MAX_TIMEOUT_SEC = 600
+MAX_FINAL_BYTES = 950_000  # Safely under 1 MiB artifacts.py MAX_MESSAGE_BYTES
+MAX_IN_FLIGHT = 6  # Safely below evaluator's 8 concurrent request limit
+CANCEL_UNWIND_SEC = 7.5  # Safely below evaluator's 10.0s CANCEL_GRACE_SEC
+MAX_TOKEN_COUNT = (1 << 53) - 1
+
+MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MiB multimodal image cap
+BASH_OFFLOAD_CHARS = 35_000
+BASH_OFFLOAD_LINES = 1_500
+READ_MAX_CHARS = 35_000
+
+HTTP_METHODS = ("GET", "POST", "DELETE", "PUT", "PATCH", "HEAD", "OPTIONS")
+
+
+class Cancelled(Exception):
+    """Raised when the evaluator cancels the task or closes the connection."""
+
+
+class TaskError(Exception):
+    """Raised when a container request is invalid or fails (`ok: false`)."""
+
+
+class _CallableStr(str):
+    """String subclass that can also be called as a zero-arg method if needed."""
+
+    def __call__(self) -> str:
+        return str(self)
+
+
+def sanitize_utf8(text: str) -> str:
+    """Replaces any unpaired UTF-16 surrogates so UTF-8 encoding never fails."""
+    if not isinstance(text, str):
+        text = str(text)
+    return text.encode("utf-8", "replace").decode("utf-8")
+
+
+def positive_int(value: Any, default: int, cap: int | None = None) -> int:
+    """Parses a positive integer from a tool argument, falling back to `default`."""
+    number: int | float = 0.0
+    if isinstance(value, int) and not isinstance(value, bool):
+        number = value
+    elif not isinstance(value, bool):
+        with contextlib.suppress(TypeError, ValueError, OverflowError):
+            number = float(value)
+    limit = math.ceil(number) if 0 < number < math.inf else default
+    return limit if cap is None else min(limit, cap)
+
+
+def nonneg_token_int(value: Any) -> int:
+    """Clamps token counts to valid protocol integers `0 .. 2^53 - 1`."""
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        iv = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return min(max(0, iv), MAX_TOKEN_COUNT)
+
+
+def time_share(
+    left: float | None, reserve: float, fraction: float = 0.25
+) -> float | None:
+    """Computes spendable seconds while keeping at most `fraction` as reserve."""
+    if left is None:
+        return None
+    left = max(left, 0.0)
+    return left - min(max(reserve, 0.0), left * fraction)
+
+
+def _validate_text(what: str, value: Any) -> str:
+    """Validates non-empty UTF-8 text without NUL bytes or unpaired surrogates."""
+    if not isinstance(value, str) or not value:
+        raise TaskError(f"{what} is empty or not text")
+    if "\x00" in value:
+        raise TaskError(f"{what} holds a NUL byte")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise TaskError(f"{what} is not valid UTF-8 (unpaired surrogate)") from None
+    return value
+
+
+def _clamp_seconds(value: Any, cap: int = MAX_TIMEOUT_SEC) -> int:
+    """Clamps a timeout value into `1..cap` seconds (defaulting None to 120)."""
+    effective_cap = min(max(1, int(cap)), MAX_TIMEOUT_SEC)
+    if value is None:
+        return min(120, effective_cap)
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or (isinstance(value, float) and not math.isfinite(value))
+    ):
+        raise TaskError("timeout_sec must be a finite number of seconds")
+    return min(max(1, int(value)), effective_cap)
+
+
+def encode_frame(message: dict[str, Any]) -> str:
+    """Serializes `message` with `ensure_ascii=False` and enforces <= 16 MiB."""
+    frame = json.dumps(message, ensure_ascii=False)
+    try:
+        raw = frame.encode("utf-8")
+    except UnicodeEncodeError:
+        frame = sanitize_utf8(frame)
+        raw = frame.encode("utf-8")
+    if len(raw) > MAX_FRAME_BYTES:
+        hint = (
+            "write a script via write_file and execute it"
+            if message.get("type") == "exec"
+            else "reduce payload size"
+        )
+        raise TaskError(
+            f"{message.get('type')}: frame is {len(raw)} UTF-8 bytes, exceeding "
+            f"16 MiB ({MAX_FRAME_BYTES} bytes); {hint}"
+        )
+    return frame
+
+
+def truncate_final_message(text: str) -> str:
+    """Truncates `final_message` cleanly on a UTF-8 character boundary < 1 MiB."""
+    clean = sanitize_utf8(text or "")
+    encoded = clean.encode("utf-8")
+    if len(encoded) <= MAX_FINAL_BYTES:
+        return clean
+    suffix = "\n[... final message truncated to fit protocol limit ...]"
+    budget = MAX_FINAL_BYTES - len(suffix.encode("utf-8"))
+    trimmed = encoded[: max(0, budget)].decode("utf-8", errors="ignore")
+    return trimmed + suffix
+
+
+def mcp_allows(url: str, servers: list[dict[str, Any]]) -> bool:
+    """Checks whether `url` is permitted by the evaluator's MCP URL rules."""
+    try:
+        path = urllib.parse.urlsplit(url).path
+    except ValueError:
+        return False
+    decoded = urllib.parse.unquote(path)
+    if (
+        "%2f" in path.lower()
+        or "%5c" in path.lower()
+        or "\\" in path
+        or ";" in decoded
+        or {".", ".."} & set(decoded.split("/"))
+    ):
+        return False
+    for server in servers:
+        base = str(server.get("url") or "")
+        if base and (
+            url == base
+            or ("?" not in base and url.startswith(base + "?"))
+            or url.startswith(base.rstrip("/") + "/")
+        ):
+            return True
+    return False
+
+
+def detect_image_mime(data: bytes) -> str | None:
+    """Detects PNG, JPEG, GIF, or WEBP magic bytes."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n") or data.startswith(b"\x89PNG"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
+
+def is_binary_bytes(data: bytes) -> bool:
+    """Detects binary payloads via magic headers, NUL bytes, control ratio, and UTF-8 check."""
+    if not data:
+        return False
+    if b"\x00" in data:
+        return True
+    binary_magics = (
+        b"PK\x03\x04",
+        b"PK\x05\x06",
+        b"%PDF-",
+        b"\x1f\x8b\x08",
+        b"\x7fELF",
+        b"\xd0\xcf\x11\xe0",
+        b"SQLite format 3",
+        b"7z\xbc\xaf\x27\x1c",
+        b"Rar!\x1a\x07",
+        b"\x28\xb5\x2f\xfd",
+    )
+    if data.startswith(binary_magics):
+        return True
+    sample = data[:65536]
+    ctrl_count = sum(
+        1 for b in sample if (b < 32 and b not in (9, 10, 12, 13)) or b == 127
+    )
+    if ctrl_count / len(sample) > 0.02:
+        return True
+    try:
+        data.decode("utf-8")
+        return False
+    except UnicodeDecodeError:
+        high_or_ctrl = sum(
+            1
+            for b in sample
+            if b >= 0x80 or (b < 32 and b not in (9, 10, 12, 13)) or b == 127
+        )
+        return (high_or_ctrl / len(sample)) > 0.15
+
+
+class Session:
+    """One PLEBench task session over WebSocket v1 with bounded concurrency."""
+
+    MAX_IN_FLIGHT = MAX_IN_FLIGHT
+
+    def __init__(self, ws: Any, task: dict[str, Any]) -> None:
+        self.ws = ws
+        self.task = task
+        self.session_id: str = str(task.get("session") or "")
+        self.instruction: str = str(task["instruction"])
+        self.workdir: str = str(task.get("workdir") or "/")
+        raw_limits = task.get("limits")
+        self.limits: dict[str, Any] = (
+            dict(raw_limits) if isinstance(raw_limits, dict) else {}
+        )
+        raw_servers = task.get("mcp_servers")
+        self.mcp_servers: list[dict[str, Any]] = (
+            [dict(s) for s in raw_servers if isinstance(s, dict)]
+            if isinstance(raw_servers, list)
+            else []
+        )
+        budget = self.limits.get("agent_timeout_sec")
+        if (
+            isinstance(budget, (int, float))
+            and not isinstance(budget, bool)
+            and math.isfinite(budget)
+            and budget > 0
+        ):
+            self.time_limit_sec: float | None = float(budget)
+            self.deadline: float | None = time.monotonic() + float(budget)
+        else:
+            self.time_limit_sec = None
+            self.deadline = None
+
+        self.verified_final_message: str = ""
+        self.draft_final_message: str = ""
+        self.cancelled: asyncio.Event = asyncio.Event()
+        self.cancel_reason: str = ""
+
+        self.total_input_tokens: int = 0
+        self.total_output_tokens: int = 0
+        self.total_cache_read_tokens: int = 0
+        self.model_calls: int = 0
+
+        self._ids = itertools.count(1)
+        self._waiting: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._send_lock = asyncio.Lock()
+        self._in_flight = asyncio.Semaphore(MAX_IN_FLIGHT)
+
+    @property
+    def effective_final_message(self) -> _CallableStr:
+        """Returns `verified_final_message` if set, otherwise `draft_final_message`."""
+        return _CallableStr(self.verified_final_message or self.draft_final_message)
+
+    @property
+    def final_message(self) -> str:
+        """Compatibility alias returning `effective_final_message`."""
+        return str(self.effective_final_message)
+
+    @final_message.setter
+    def final_message(self, value: str) -> None:
+        self.draft_final_message = value or ""
+
+    def time_left(self) -> float | None:
+        """Returns remaining seconds before deadline using `time.monotonic()`."""
+        return None if self.deadline is None else self.deadline - time.monotonic()
+
+    def _max_exec_timeout(self) -> int:
+        raw = self.limits.get("exec_timeout_sec")
+        return positive_int(raw, MAX_TIMEOUT_SEC, MAX_TIMEOUT_SEC)
+
+    async def send(self, message: dict[str, Any]) -> None:
+        """Serializes `message` as UTF-8 JSON and sends it over the WebSocket."""
+        frame = encode_frame(message)
+        await self._send_raw(frame)
+
+    async def _send_raw(self, frame: str) -> None:
+        async with self._send_lock:
+            await self.ws.send(frame)
+
+    async def _read_loop(self) -> None:
+        """Reads evaluator frames and resolves pending request futures."""
+        try:
+            async for frame in self.ws:
+                try:
+                    msg = json.loads(frame)
+                except ValueError:
+                    msg = None
+                if not isinstance(msg, dict):
+                    continue
+                mtype = msg.get("type")
+                rid = msg.get("id")
+                if mtype == "result" and isinstance(rid, str) and rid in self._waiting:
+                    fut = self._waiting.pop(rid)
+                    if not fut.done():
+                        fut.set_result(msg)
+                elif mtype == "cancel":
+                    self.cancel_reason = str(msg.get("reason") or "cancelled")
+                    break
+        except ConnectionClosed:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"vanguard.protocol_bridge: reader error: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+        finally:
+            self.cancelled.set()
+            for fut in self._waiting.values():
+                if not fut.done():
+                    fut.set_exception(Cancelled(self.cancel_reason or "cancelled"))
+            self._waiting.clear()
+
+    async def request(self, kind: str, **fields: Any) -> dict[str, Any]:
+        """Sends a request guarded by `MAX_IN_FLIGHT=6` and awaits its result."""
+        if self.cancelled.is_set():
+            raise Cancelled(self.cancel_reason or "cancelled")
+
+        rid = str(next(self._ids))
+        message = {
+            "type": kind,
+            "id": rid,
+            **{k: v for k, v in fields.items() if v is not None},
+        }
+        frame = encode_frame(message)
+
+        async with self._in_flight:
+            if self.cancelled.is_set():
+                raise Cancelled(self.cancel_reason or "cancelled")
+            loop = asyncio.get_running_loop()
+            fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+            self._waiting[rid] = fut
+            try:
+                try:
+                    await self._send_raw(frame)
+                except ConnectionClosed:
+                    self.cancelled.set()
+                    if fut.done() and not fut.cancelled():
+                        fut.exception()
+                    raise Cancelled("connection closed") from None
+                return await fut
+            finally:
+                self._waiting.pop(rid, None)
+
+    async def exec(self, command: str, timeout_sec: int = 120) -> dict[str, Any]:
+        """Runs `bash -c command` inside the task container."""
+        result = await self.request(
+            "exec",
+            command=_validate_text("exec: command", command),
+            timeout_sec=_clamp_seconds(timeout_sec, self._max_exec_timeout()),
+        )
+        if not result.get("ok", True):
+            raise TaskError(str(result.get("error") or "exec failed"))
+        return result
+
+    async def read_result(self, path: str) -> dict[str, Any]:
+        """Sends a `read_file` request and returns the raw evaluator dictionary."""
+        return await self.request(
+            "read_file",
+            path=_validate_text("read_file: path", path),
+        )
+
+    async def read_file(self, path: str) -> bytes:
+        """Reads the complete raw bytes of `path` from the task container."""
+        result = await self.read_result(path)
+        if not result.get("ok"):
+            raise TaskError(str(result.get("error") or f"could not read {path}"))
+        if result.get("truncated"):
+            raise TaskError(
+                f"{path} is {result.get('size')} bytes, exceeding the 10 MB "
+                "single-read protocol limit; read or inspect it via bash"
+            )
+        return base64.b64decode(result.get("content_b64") or "")
+
+    async def write_file(
+        self, path: str, data: bytes | bytearray | str, append: bool = False
+    ) -> int:
+        """Writes `data` to `path` in 4 MiB chunks under `MAX_WRITE_BYTES`."""
+        valid_path = _validate_text("write_file: path", path)
+        if isinstance(data, str):
+            raw = sanitize_utf8(data).encode("utf-8")
+        elif isinstance(data, (bytes, bytearray)):
+            raw = bytes(data)
+        else:
+            raise TaskError("write_file: data must be bytes or str")
+
+        size = 0
+        for start in range(0, max(len(raw), 1), WRITE_CHUNK_BYTES):
+            chunk = raw[start : start + WRITE_CHUNK_BYTES]
+            result = await self.request(
+                "write_file",
+                path=valid_path,
+                append=bool(append) or start > 0,
+                content_b64=base64.b64encode(chunk).decode("ascii"),
+            )
+            if not result.get("ok"):
+                raise TaskError(str(result.get("error") or f"could not write {path}"))
+            size = int(result.get("size", size))
+        return size
+
+    async def http(
+        self,
+        url: str,
+        method: str = "POST",
+        headers: dict[str, str] | None = None,
+        body: bytes | bytearray | str = b"",
+        timeout_sec: int = 300,
+    ) -> dict[str, Any]:
+        """Sends an HTTP request to an allowed task MCP URL (preserving exact URL)."""
+        valid_url = _validate_text("http: url", url)
+        if not mcp_allows(valid_url, self.mcp_servers):
+            raise TaskError(
+                f"http: {valid_url!r} is not permitted by session mcp_servers"
+            )
+        upper_method = str(method or "POST").upper()
+        if upper_method not in HTTP_METHODS:
+            raise TaskError(f"http: invalid method {upper_method!r}")
+        clean_headers = dict(headers or {})
+        if not all(
+            isinstance(k, str) and isinstance(v, str)
+            for k, v in clean_headers.items()
+        ):
+            raise TaskError("http: header keys and values must be strings")
+        for k, v in clean_headers.items():
+            _validate_text("http: header", f"{k}:{v}")
+
+        if isinstance(body, str):
+            raw_body = sanitize_utf8(body).encode("utf-8")
+        elif isinstance(body, (bytes, bytearray)):
+            raw_body = bytes(body)
+        else:
+            raise TaskError("http: body must be bytes or str")
+
+        if len(raw_body) > MAX_HTTP_BYTES:
+            raise TaskError(
+                f"http: body is {len(raw_body)} bytes, over {MAX_HTTP_BYTES}"
+            )
+
+        result = await self.request(
+            "http",
+            url=valid_url,  # Exact URL preserved (including trailing '/')
+            method=upper_method,
+            headers=clean_headers,
+            timeout_sec=_clamp_seconds(timeout_sec, self._max_exec_timeout()),
+            body_b64=base64.b64encode(raw_body).decode("ascii"),
+        )
+        if not result.get("ok", True):
+            raise TaskError(str(result.get("error") or "http failed"))
+        return {
+            "status": int(result["status"]),
+            "headers": dict(result.get("headers") or {}),
+            "body": base64.b64decode(result.get("body_b64") or ""),
+            "truncated": bool(result.get("truncated")),
+        }
+
+    async def log(self, text: str) -> None:
+        """Sends a progress log message (up to 20,000 chars) to the evaluator."""
+        with contextlib.suppress(ConnectionClosed):
+            await self.send({"type": "log", "text": sanitize_utf8(text)[:20000]})
+
+    async def usage(
+        self,
+        model: str,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_read_tokens: int = 0,
+    ) -> None:
+        """Reports token usage for one model call to the evaluator."""
+        in_tok = nonneg_token_int(input_tokens)
+        out_tok = nonneg_token_int(output_tokens)
+        cache_tok = nonneg_token_int(cache_read_tokens)
+        self.total_input_tokens += in_tok
+        self.total_output_tokens += out_tok
+        self.total_cache_read_tokens += cache_tok
+        self.model_calls += 1
+        with contextlib.suppress(ConnectionClosed):
+            await self.send(
+                {
+                    "type": "usage",
+                    "model": str(model) if model is not None else "unknown",
+                    "input_tokens": in_tok,
+                    "output_tokens": out_tok,
+                    "cache_read_tokens": cache_tok,
+                }
+            )
+
+
+class WorkspaceTools:
+    """Safe, multimodal, log-offloading container workspace tools over `Session`."""
+
+    def __init__(
+        self,
+        session: Session,
+        *,
+        log_dir: str = "/tmp/_vanguard/logs",
+    ) -> None:
+        self.session = session
+        self.log_dir = log_dir.rstrip("/") or "/tmp/_vanguard/logs"
+        self._bash_counter = 0
+        self._edit_lock = asyncio.Lock()
+
+    def resolve_path(self, path: str) -> str:
+        """Resolves `path` relative to `session.workdir` using POSIX semantics."""
+        clean = (path or "").strip()
+        if not clean:
+            raise TaskError("path must be a non-empty string")
+        if clean.startswith("/"):
+            normed = posixpath.normpath(clean)
+            return "/" + normed.lstrip("/") if normed.startswith("//") else normed
+        base = self.session.workdir or "/"
+        joined = posixpath.join(base, clean)
+        normed = posixpath.normpath(joined)
+        return "/" + normed.lstrip("/") if normed.startswith("//") else normed
+
+    async def bash(
+        self,
+        command: str,
+        timeout_sec: int = 120,
+        finish_margin: float = 240.0,
+    ) -> str:
+        """Executes `command` with deadline clamping, explicit flags, and log offload."""
+        cap = self.session._max_exec_timeout()  # noqa: SLF001
+        left = self.session.time_left()
+        if left is not None:
+            cap = min(cap, max(1, int(left - max(0.0, float(finish_margin)))))
+        effective_timeout = positive_int(timeout_sec, min(120, cap), cap)
+
+        result = await self.session.exec(command, timeout_sec=effective_timeout)
+        exit_code = result.get("exit_code", 0)
+        raw_output = sanitize_utf8(str(result.get("output") or ""))
+        timed_out = bool(result.get("timed_out"))
+        truncated = bool(result.get("truncated"))
+
+        lines = raw_output.splitlines()
+        if len(raw_output) > BASH_OFFLOAD_CHARS or len(lines) > BASH_OFFLOAD_LINES:
+            self._bash_counter += 1
+            log_path = f"{self.log_dir}/bash_{self._bash_counter:04d}.log"
+            saved = False
+            try:
+                await self.session.write_file(log_path, raw_output, append=False)
+                saved = True
+            except Exception:  # noqa: BLE001
+                saved = False
+            body = self._format_offloaded_output(
+                raw_output,
+                lines,
+                log_path=log_path if saved else None,
+            )
+        else:
+            body = raw_output if raw_output else "(no output)"
+
+        flags: list[str] = []
+        if timed_out:
+            flags.append("[TIMED OUT]")
+        if truncated:
+            flags.append("[OUTPUT TRUNCATED BY EVALUATOR AT 100KB]")
+        suffix = ("\n" + "\n".join(flags)) if flags else ""
+        return f"exit_code={exit_code}\n{body}{suffix}"
+
+    @staticmethod
+    def _format_offloaded_output(
+        raw_output: str,
+        lines: list[str],
+        *,
+        log_path: str | None,
+    ) -> str:
+        if len(lines) > BASH_OFFLOAD_LINES:
+            head_text = "\n".join(lines[:350])[:14_000]
+            tail_text = "\n".join(lines[-250:])[-12_000:]
+        else:
+            head_text = raw_output[:15_000]
+            tail_text = raw_output[-12_000:]
+        loc_note = (
+            f"Full output saved to {log_path} "
+            f"({len(raw_output)} chars, {len(lines)} lines). "
+            f"Inspect specific sections with read_file(path={log_path!r}, offset=..., limit=...)."
+            if log_path
+            else f"Output exceeded inline threshold ({len(raw_output)} chars, {len(lines)} lines)."
+        )
+        return (
+            f"{head_text}\n"
+            f"\n[... middle omitted; {loc_note} ...]\n\n"
+            f"{tail_text}"
+        )
+
+    async def read_file(
+        self,
+        path: str,
+        offset: int = 1,
+        limit: int = 400,
+    ) -> str | list[dict[str, Any]]:
+        """Reads text (paged with `L1:` numbers) or PNG/JPEG/GIF/WEBP images."""
+        resolved = self.resolve_path(path)
+        data = await self.session.read_file(resolved)
+
+        mime = detect_image_mime(data)
+        if mime is not None:
+            if len(data) <= MAX_IMAGE_BYTES:
+                b64 = base64.b64encode(data).decode("ascii")
+                return [
+                    {
+                        "type": "text",
+                        "text": f"Image {resolved} ({mime}, {len(data)} bytes)",
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{b64}"},
+                    },
+                ]
+            return (
+                f"{resolved} is a {mime} image of {len(data)} bytes "
+                f"(exceeds {MAX_IMAGE_BYTES} byte inline vision limit); "
+                "downscale it with Python/Pillow in bash before viewing."
+            )
+
+        if not data:
+            return f"{resolved} (empty file, 0 bytes)"
+
+        if is_binary_bytes(data):
+            return (
+                f"{resolved} is a binary file ({len(data)} bytes); "
+                "inspect or parse it using python3 or CLI utilities via bash."
+            )
+
+        text = data.decode("utf-8", "replace")
+        lines = text.splitlines()
+        total = len(lines)
+        if total == 0:
+            return f"{resolved} (empty file)"
+
+        start = positive_int(offset, 1)
+        max_lines = positive_int(limit, 400, 5000)
+        if start > total:
+            return (
+                f"{resolved}: offset {start} is past end of file "
+                f"(Showing lines 0-0 of {total})."
+            )
+
+        selected: list[str] = []
+        used_chars = 0
+        line_clipped = False
+        for line_no in range(start, min(total, start + max_lines - 1) + 1):
+            raw_line = lines[line_no - 1]
+            if len(raw_line) > READ_MAX_CHARS - 256:
+                raw_line = (
+                    raw_line[: READ_MAX_CHARS - 512]
+                    + f" ... [line clipped from {len(lines[line_no - 1])} chars]"
+                )
+                line_clipped = True
+            formatted = f"L{line_no}: {raw_line}"
+            if selected and used_chars + len(formatted) + 1 > READ_MAX_CHARS:
+                line_clipped = True
+                break
+            selected.append(formatted)
+            used_chars += len(formatted) + 1
+
+        end = start + len(selected) - 1
+        body = "\n".join(selected)
+        is_partial = start > 1 or end < total or line_clipped
+        if is_partial:
+            next_hint = (
+                f" Use offset={end + 1} to continue."
+                if end < total
+                else ""
+            )
+            return f"{body}\n[Showing lines {start}-{end} of {total}.{next_hint}]"
+        return body
+
+    async def write_file(
+        self,
+        path: str,
+        content: str,
+        append: bool = False,
+    ) -> str:
+        """Writes surrogate-safe UTF-8 text to `path`."""
+        resolved = self.resolve_path(path)
+        clean_bytes = sanitize_utf8(content).encode("utf-8")
+        async with self._edit_lock:
+            size = await self.session.write_file(
+                resolved, clean_bytes, append=bool(append)
+            )
+        return f"Wrote {len(clean_bytes)} bytes to {resolved} (file size: {size} bytes)"
+
+    async def edit_file(
+        self,
+        path: str,
+        old_text: str,
+        new_text: str,
+        replace_all: bool = False,
+    ) -> str:
+        """Replaces `old_text` with `new_text` under an async lock with CRLF fallback."""
+        resolved = self.resolve_path(path)
+        if not isinstance(old_text, str) or not old_text:
+            return f"error: old_text must be a non-empty string for {resolved}"
+        safe_old = sanitize_utf8(old_text)
+        safe_new = sanitize_utf8(new_text)
+
+        async with self._edit_lock:
+            raw = await self.session.read_file(resolved)
+            current = raw.decode("utf-8", "replace")
+
+            exact_count = current.count(safe_old)
+            if exact_count > 1 and not replace_all:
+                return (
+                    f"error: old_text occurs {exact_count} times in {resolved}; "
+                    "add surrounding lines for uniqueness or set replace_all=True"
+                )
+            if exact_count >= 1:
+                updated = (
+                    current.replace(safe_old, safe_new)
+                    if replace_all
+                    else current.replace(safe_old, safe_new, 1)
+                )
+                await self.session.write_file(
+                    resolved, updated.encode("utf-8"), append=False
+                )
+                replaced = exact_count if replace_all else 1
+                return f"Replaced {replaced} occurrence(s) in {resolved}"
+
+            # CRLF-normalized fallback when mismatch is strictly `\r\n` vs `\n`
+            norm_current = current.replace("\r\n", "\n")
+            norm_old = safe_old.replace("\r\n", "\n")
+            norm_count = norm_current.count(norm_old)
+            if norm_count == 0:
+                return f"error: old_text was not found in {resolved}"
+            if norm_count > 1 and not replace_all:
+                return (
+                    f"error: old_text occurs {norm_count} times in {resolved} "
+                    "(after CRLF normalization); add context or set replace_all=True"
+                )
+
+            crlf_old = norm_old.replace("\n", "\r\n")
+            norm_new = safe_new.replace("\r\n", "\n")
+            if current.count(crlf_old) == norm_count:
+                crlf_new = norm_new.replace("\n", "\r\n")
+                updated = (
+                    current.replace(crlf_old, crlf_new)
+                    if replace_all
+                    else current.replace(crlf_old, crlf_new, 1)
+                )
+            else:
+                predominantly_crlf = current.count("\r\n") > (
+                    norm_current.count("\n") / 2
+                )
+                updated_norm = (
+                    norm_current.replace(norm_old, norm_new)
+                    if replace_all
+                    else norm_current.replace(norm_old, norm_new, 1)
+                )
+                updated = (
+                    updated_norm.replace("\n", "\r\n")
+                    if predominantly_crlf
+                    else updated_norm
+                )
+
+            await self.session.write_file(
+                resolved, updated.encode("utf-8"), append=False
+            )
+            replaced = norm_count if replace_all else 1
+            return f"Replaced {replaced} occurrence(s) in {resolved} (CRLF-normalized)"
+
+    @staticmethod
+    def tool_schemas() -> list[dict[str, Any]]:
+        """Returns deterministic OpenAI function schemas for the 4 workspace tools."""
+        return [
+            {
+                "type": "function",
+                "function": {
+                    "name": "bash",
+                    "description": (
+                        "Run a bash command in the Linux task container and return "
+                        "its exit code and output. Each call starts in workdir."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "command": {"type": "string"},
+                            "timeout_sec": {
+                                "type": "integer",
+                                "description": "Command timeout in seconds (default 120, max 600).",
+                            },
+                        },
+                        "required": ["command"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": (
+                        "Read a UTF-8 text file (with 1-based L<n>: line numbers and "
+                        "offset/limit paging) or inspect a PNG/JPEG/GIF/WEBP image."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "offset": {
+                                "type": "integer",
+                                "description": "1-based starting line number (default 1).",
+                            },
+                            "limit": {
+                                "type": "integer",
+                                "description": "Maximum lines to return (default 400).",
+                            },
+                        },
+                        "required": ["path"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "write_file",
+                    "description": (
+                        "Create, overwrite, or append to a UTF-8 text file in the "
+                        "task container (parent directories are created automatically)."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "content": {"type": "string"},
+                            "append": {
+                                "type": "boolean",
+                                "description": "Append instead of overwriting (default false).",
+                            },
+                        },
+                        "required": ["path", "content"],
+                    },
+                },
+            },
+            {
+                "type": "function",
+                "function": {
+                    "name": "edit_file",
+                    "description": (
+                        "Replace exact text in an existing file. old_text must "
+                        "appear once unless replace_all is true."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "old_text": {"type": "string"},
+                            "new_text": {"type": "string"},
+                            "replace_all": {"type": "boolean"},
+                        },
+                        "required": ["path", "old_text", "new_text"],
+                    },
+                },
+            },
+        ]
+
+    async def execute(
+        self,
+        name: str,
+        args: dict[str, Any],
+        *,
+        finish_margin: float = 240.0,
+    ) -> str | list[dict[str, Any]]:
+        """Dispatches one of the 4 workspace tools safely."""
+        try:
+            if name == "bash":
+                return await self.bash(
+                    command=str(args.get("command") or ""),
+                    timeout_sec=args.get("timeout_sec", 120),
+                    finish_margin=finish_margin,
+                )
+            if name == "read_file":
+                return await self.read_file(
+                    path=str(args.get("path") or ""),
+                    offset=args.get("offset", 1),
+                    limit=args.get("limit", 400),
+                )
+            if name == "write_file":
+                if "content" not in args or args.get("content") is None:
+                    return "error: write_file requires 'content'"
+                return await self.write_file(
+                    path=str(args.get("path") or ""),
+                    content=str(args.get("content")),
+                    append=bool(args.get("append", False)),
+                )
+            if name == "edit_file":
+                if args.get("old_text") is None or args.get("new_text") is None:
+                    return "error: edit_file requires 'old_text' and 'new_text'"
+                return await self.edit_file(
+                    path=str(args.get("path") or ""),
+                    old_text=str(args.get("old_text")),
+                    new_text=str(args.get("new_text")),
+                    replace_all=bool(args.get("replace_all", False)),
+                )
+            return f"error: unknown workspace tool {name!r}"
+        except TaskError as exc:
+            return f"error: {exc}"
+        except Cancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            return f"error: {type(exc).__name__}: {exc}"
+
+
+async def handle_ws_session(
+    ws: Any,
+    handler: Callable[[Session], Awaitable[str | None]],
+    *,
+    active_sessions: set[Session] | None = None,
+) -> None:
+    """Runs one evaluator WebSocket connection from `task` through `done`."""
+    try:
+        raw_first = await ws.recv()
+        task = json.loads(raw_first)
+    except ConnectionClosed:
+        return
+    except ValueError:
+        task = None
+
+    if (
+        not isinstance(task, dict)
+        or task.get("type") != "task"
+        or not isinstance(task.get("instruction"), str)
+    ):
+        with contextlib.suppress(ConnectionClosed):
+            await ws.send(
+                encode_frame(
+                    {"type": "error", "message": "expected a task message first"}
+                )
+            )
+        return
+
+    session = Session(ws, task)
+    if active_sessions is not None:
+        active_sessions.add(session)
+
+    reader = asyncio.create_task(session._read_loop())  # noqa: SLF001
+    work = asyncio.create_task(handler(session))
+    stop = asyncio.create_task(session.cancelled.wait())
+
+    try:
+        done, _ = await asyncio.wait(
+            {work, stop}, return_when=asyncio.FIRST_COMPLETED
+        )
+        if work in done and not work.cancelled():
+            exc = work.exception()
+            if exc is None:
+                answer = work.result()
+                chosen = (
+                    session.verified_final_message
+                    or (answer if isinstance(answer, str) and answer.strip() else "")
+                    or session.draft_final_message
+                    or "Task completed."
+                )
+                await session.send(
+                    {
+                        "type": "done",
+                        "final_message": truncate_final_message(chosen),
+                    }
+                )
+                return
+            if not isinstance(exc, (Cancelled, asyncio.CancelledError)):
+                print(
+                    f"vanguard.protocol_bridge: handler error: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                best = str(session.effective_final_message)
+                if best:
+                    await session.log(
+                        f"handler error after summary: {type(exc).__name__}: {exc}"[
+                            :2000
+                        ]
+                    )
+                    await session.send(
+                        {
+                            "type": "done",
+                            "final_message": truncate_final_message(best),
+                        }
+                    )
+                else:
+                    await session.send(
+                        {
+                            "type": "error",
+                            "message": f"{type(exc).__name__}: {exc}"[:2000],
+                        }
+                    )
+                return
+
+        # Cancel / unwind path: strictly bounded within CANCEL_UNWIND_SEC (7.5s < 10s)
+        unwind_deadline = time.monotonic() + CANCEL_UNWIND_SEC
+        if not work.done():
+            grace = max(0.05, min(1.5, unwind_deadline - time.monotonic()))
+            await asyncio.wait({work}, timeout=grace)
+        if not work.done():
+            work.cancel()
+            rem = max(0.05, unwind_deadline - time.monotonic())
+            await asyncio.wait({work}, timeout=rem)
+
+        answer = (
+            work.result()
+            if work.done() and not work.cancelled() and work.exception() is None
+            else None
+        )
+        final_text = (
+            session.verified_final_message
+            or (answer if isinstance(answer, str) and answer.strip() else "")
+            or session.draft_final_message
+            or "(stopped: task cancelled before completion)"
+        )
+        await session.send(
+            {
+                "type": "done",
+                "final_message": truncate_final_message(final_text),
+            }
+        )
+    except ConnectionClosed:
+        pass
+    finally:
+        if active_sessions is not None:
+            active_sessions.discard(session)
+        for task_obj in (work, stop, reader):
+            if not task_obj.done():
+                task_obj.cancel()
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await asyncio.gather(work, stop, reader, return_exceptions=True)
+
+
+async def serve_forever(
+    handler: Callable[[Session], Awaitable[str | None]],
+    *,
+    host: str = "0.0.0.0",
+    port: int | None = None,
+    stop_event: asyncio.Event | None = None,
+) -> None:
+    """Runs the PLEBench WebSocket server until `stop_event` or SIGTERM/SIGINT."""
+    listen_port = int(
+        port if port is not None else os.environ.get("PORT", "8765")
+    )
+    shutdown = stop_event or asyncio.Event()
+    active_sessions: set[Session] = set()
+    active_conn_tasks: set[asyncio.Task[None]] = set()
+    loop = asyncio.get_running_loop()
+    restores: list[tuple[int, Any]] = []
+
+    def _trigger_shutdown() -> None:
+        shutdown.set()
+        for sess in list(active_sessions):
+            sess.cancel_reason = "server_shutdown"
+            sess.cancelled.set()
+
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is None:
+            continue
+        installed = False
+        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+            loop.add_signal_handler(sig, _trigger_shutdown)
+            installed = True
+        if not installed:
+            with contextlib.suppress(ValueError, OSError):
+                prev = signal.getsignal(sig)
+                signal.signal(
+                    sig,
+                    lambda _s, _f: loop.call_soon_threadsafe(_trigger_shutdown),
+                )
+                restores.append((sig, prev))
+
+    async def _on_connect(ws: Any) -> None:
+        t = asyncio.current_task()
+        if t is not None:
+            active_conn_tasks.add(t)
+        try:
+            await handle_ws_session(
+                ws, handler, active_sessions=active_sessions
+            )
+        finally:
+            if t is not None:
+                active_conn_tasks.discard(t)
+
+    try:
+        async with _ws_serve(
+            _on_connect,
+            host,
+            listen_port,
+            max_size=MAX_FRAME_BYTES,
+            ping_interval=None,
+        ):
+            print(f"listening on {host}:{listen_port}", flush=True)
+            await shutdown.wait()
+            if active_conn_tasks:
+                await asyncio.wait(
+                    active_conn_tasks, timeout=CANCEL_UNWIND_SEC + 0.5
+                )
+    finally:
+        for sig_name in ("SIGTERM", "SIGINT"):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                    loop.remove_signal_handler(sig)
+        for sig, prev in restores:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(sig, prev)
+
+
+def run_server(
+    handler: Callable[[Session], Awaitable[str | None]],
+    *,
+    host: str = "0.0.0.0",
+    port: int | None = None,
+) -> None:
+    """Entrypoint starting the async WebSocket server with graceful shutdown."""
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(serve_forever(handler, host=host, port=port))

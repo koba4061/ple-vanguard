@@ -1,0 +1,830 @@
+# Copyright 2026 PLE-Vanguard Authors
+# Licensed under the Apache License, Version 2.0
+
+"""Main PLE-Vanguard autonomous engineering orchestrator (`VanguardAgent` & `solve`).
+
+Integrates:
+- Layer 0 (`protocol_bridge`): Concurrency-bounded WebSocket `Session` + multimodal,
+  log-offloading `WorkspaceTools`.
+- Layer 1 (`model_client` + `prompts`): Multi-provider streaming `ModelClient` with
+  100% static token-0 `STATIC_SYSTEM_PROMPT` and 3-point prefix caching.
+- Layer 2 (`mcp_supervisor` + `context_compactor`): Archipelago Catalog / Direct
+  `MCPSupervisor`, non-destructive APEC `ContextCompactor`, and `DoomLoopDetector`.
+- Layer 3 (`container_audit` + `challenger`): Two-gate pre-completion verification:
+  - Gate 1: Zero-cost deterministic container deliverable & visual audit
+    (`run_container_audit`).
+  - Gate 2: Fresh-context independent engineering recomputation & audit
+    (`VeriHarnessChallenger`).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import shlex
+from typing import Any
+
+import openai
+
+from .challenger import VeriHarnessChallenger
+from .container_audit import AuditReport, run_container_audit
+from .context_compactor import (
+    ContextCompactor,
+    DoomLoopDetector,
+    merge_adjacent_users,
+)
+from .mcp_supervisor import MCPSupervisor
+from .model_client import ContextOverflowError, ModelClient, OutOfTimeError
+from .prompts import (
+    STATIC_SYSTEM_PROMPT,
+    THINKING_EXHAUSTED_NUDGE,
+    WRAP_UP_PROMPT,
+    build_challenger_feedback_message,
+    build_initial_user_message,
+)
+from .protocol_bridge import (
+    Cancelled,
+    Session,
+    TaskError,
+    WorkspaceTools,
+    positive_int,
+    time_share,
+)
+
+DEFAULT_FINISH_MARGIN_SEC = 240.0
+DEFAULT_VERIFY_MAX_ROUNDS = 2
+DEFAULT_CHALLENGER_MIN_SEC = 420.0
+DEFAULT_MAX_TURNS = 160
+SHORT_TASK_AUDIT_THRESHOLD_SEC = 120.0
+
+_FORBIDDEN_APPS_DATA_RE = re.compile(r"/app/tools/\.apps_data\b")
+_PARALLEL_SAFE_TOOLS = frozenset({"read_file", "mcp_search", "mcp_find"})
+
+VANGUARD_CONTROL_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "commit_final_summary",
+            "description": (
+                "Record a complete, citation-backed candidate final engineering summary "
+                "covering governing documents, verified engineering quantities/clauses, "
+                "created deliverable file paths, and completed World MCP actions."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "Complete, self-contained authoritative engineering summary.",
+                    },
+                },
+                "required": ["summary"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_deliverable_audit",
+            "description": (
+                "Run the deterministic container deliverable audit (`AuditReport`) "
+                "checking file sizes/caps, 0-byte files, symlinks, case collisions, "
+                "dual-path `/filesystem/` vs `/filesystem/filesystem/` sync, `.xlsx` "
+                "formula errors & uncached formulas, `.dxf`/`.ifc` geometry & hierarchy, "
+                "`/tmp/_vanguard/requirements_register.json`, and rendering `.pdf`/`.docx`/`.dxf` "
+                "pages to `/tmp/_vanguard/renders/*.png`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "render_visuals": {
+                        "type": "boolean",
+                        "description": "Whether to render visual PNG previews into /tmp/_vanguard/renders/ (default true).",
+                    },
+                },
+            },
+        },
+    },
+]
+
+
+def compute_finish_margin(
+    time_limit_sec: float | None,
+    configured_margin_sec: float = DEFAULT_FINISH_MARGIN_SEC,
+) -> float:
+    """Computes safe wrap-up margin without starving short (`30s-90s`) smoke tasks."""
+    base = max(0.0, float(configured_margin_sec))
+    if time_limit_sec is None or time_limit_sec <= 0:
+        return base
+    return min(base, max(3.0, float(time_limit_sec) * 0.20))
+
+
+def adapt_multimodal_output(
+    output: str | list[dict[str, Any]],
+    *,
+    supports_vision: bool,
+) -> str | list[dict[str, Any]]:
+    """Degrades `image_url` blocks cleanly to descriptive text for non-vision models."""
+    if supports_vision or not isinstance(output, list):
+        return output
+    texts: list[str] = []
+    omitted_images = 0
+    for block in output:
+        if isinstance(block, dict):
+            if block.get("type") == "text" and block.get("text"):
+                texts.append(str(block["text"]))
+            elif block.get("type") in ("image_url", "image"):
+                omitted_images += 1
+    if omitted_images:
+        texts.append(
+            f"[{omitted_images} inline image preview(s) omitted because active model "
+            "profile does not support vision; inspect geometry/rasters numerically via Python.]"
+        )
+    return "\n".join(texts) if texts else "(image output omitted for non-vision model)"
+
+
+class VanguardAgent:
+    """Autonomous 4-stage physical-engineering solver with two-gate verification."""
+
+    def __init__(
+        self,
+        session: Session,
+        *,
+        model_client: ModelClient | None = None,
+        finish_margin_sec: float | None = None,
+        verify_max_rounds: int | None = None,
+        challenger_min_time_sec: float | None = None,
+        max_turns: int | None = None,
+        enable_baseline_snapshot: bool | None = None,
+        enable_auto_audit: bool | None = None,
+        scratch_root: str | None = None,
+    ) -> None:
+        self.session = session
+        self.model_client = model_client or ModelClient(session=session)
+        if self.model_client.session is None:
+            self.model_client.session = session
+        self.scratch_root: str = (
+            (scratch_root or os.environ.get("VANGUARD_SCRATCH_DIR") or "/tmp/_vanguard")
+            .rstrip("/")
+            or "/tmp/_vanguard"
+        )
+
+        raw_margin = (
+            float(finish_margin_sec)
+            if finish_margin_sec is not None
+            else float(
+                os.environ.get(
+                    "FINISH_MARGIN_SEC", str(DEFAULT_FINISH_MARGIN_SEC)
+                )
+            )
+        )
+        self.finish_margin_sec: float = compute_finish_margin(
+            session.time_limit_sec, raw_margin
+        )
+        self.verify_max_rounds: int = max(
+            0,
+            int(
+                verify_max_rounds
+                if verify_max_rounds is not None
+                else os.environ.get(
+                    "VERIFY_MAX_ROUNDS", str(DEFAULT_VERIFY_MAX_ROUNDS)
+                )
+            ),
+        )
+        self.challenger_min_time_sec: float = float(
+            challenger_min_time_sec
+            if challenger_min_time_sec is not None
+            else os.environ.get(
+                "CHALLENGER_MIN_TIME_SEC", str(DEFAULT_CHALLENGER_MIN_SEC)
+            )
+        )
+        self.max_turns: int = max(
+            4,
+            int(
+                max_turns
+                if max_turns is not None
+                else os.environ.get("MAX_AGENT_TURNS", str(DEFAULT_MAX_TURNS))
+            ),
+        )
+
+        is_full_task = (
+            session.time_limit_sec is None
+            or session.time_limit_sec >= SHORT_TASK_AUDIT_THRESHOLD_SEC
+        )
+        self.enable_baseline_snapshot: bool = (
+            is_full_task
+            if enable_baseline_snapshot is None
+            else bool(enable_baseline_snapshot)
+        )
+        self.enable_auto_audit: bool = (
+            is_full_task if enable_auto_audit is None else bool(enable_auto_audit)
+        )
+
+        self.workspace_tools = WorkspaceTools(
+            session, log_dir=f"{self.scratch_root}/logs"
+        )
+        self.mcp_supervisor = MCPSupervisor(session)
+        self.doom_detector = DoomLoopDetector()
+        self.compactor = ContextCompactor(
+            self.model_client,
+            session=session,
+            mcp_supervisor=self.mcp_supervisor,
+            doom_detector=self.doom_detector,
+        )
+        self.challenger = VeriHarnessChallenger(
+            complete_fn=self._challenger_complete,
+            tool_runner_fn=self._challenger_tool_runner,
+            min_time_left_sec=self.challenger_min_time_sec,
+            max_turns=4,
+            include_mcp_tools=True,
+        )
+
+        self.baseline_snapshot: list[str] | None = None
+        self.mutated_workspace: bool = False
+        self.last_audit_report: AuditReport | None = None
+        self._pending_committed_summary: str = ""
+
+    def build_tools(self) -> list[dict[str, Any]]:
+        """Builds deterministically sorted function tool schemas for cache stability."""
+        combined: list[dict[str, Any]] = [
+            *self.workspace_tools.tool_schemas(),
+            *VANGUARD_CONTROL_TOOLS,
+            *self.mcp_supervisor.get_openai_tools(),
+        ]
+        combined.sort(key=lambda t: str((t.get("function") or {}).get("name", "")))
+        return combined
+
+    async def _capture_baseline_snapshot(self) -> list[str] | None:
+        """Captures initial workspace file paths & sizes + prepares `scratch_root`."""
+        work_str = self.session.workdir or "/"
+        py_code = (
+            "import os, pathlib; "
+            f"sroot = {self.scratch_root!r}; "
+            "for sub in ('logs', 'renders', 'recalc'): "
+            "pathlib.Path(sroot + '/' + sub).mkdir(parents=True, exist_ok=True); "
+            f"roots = [{work_str!r}, '/filesystem', '/app/files']; "
+            "seen = set(); count = 0\n"
+            "for r in roots:\n"
+            "  if not os.path.isdir(r): continue\n"
+            "  for dp, dns, fns in os.walk(r, followlinks=False):\n"
+            "    dns[:] = [d for d in dns if d not in {'.git','__pycache__','node_modules','.venv','venv','_vanguard','.apps_data'}]\n"
+            "    for fn in fns:\n"
+            "      fp = os.path.abspath(os.path.join(dp, fn))\n"
+            "      if fp in seen: continue\n"
+            "      seen.add(fp)\n"
+            "      try:\n"
+            "        sz = os.lstat(fp).st_size\n"
+            "        print(f'{fp}|{sz}')\n"
+            "        count += 1\n"
+            "      except OSError:\n"
+            "        pass\n"
+            "      if count >= 6000: break\n"
+            "    if count >= 6000: break"
+        )
+        cmd = f"python3 -c {shlex.quote(py_code)}"
+        try:
+            res = await self.session.exec(cmd, timeout_sec=20)
+        except Cancelled:
+            raise
+        except TaskError:
+            return None
+        if int(res.get("exit_code", 1) or 0) != 0:
+            return None
+        raw_out = str(res.get("output") or "")
+        entries = [
+            ln.strip()
+            for ln in raw_out.splitlines()
+            if ln.strip() and "|" in ln
+        ]
+        return entries
+
+    async def _run_audit_gate(
+        self, *, render_visuals: bool = True
+    ) -> AuditReport:
+        left = self.session.time_left()
+        audit_timeout = 90.0
+        if left is not None:
+            audit_timeout = max(10.0, min(90.0, left * 0.30))
+        report = await run_container_audit(
+            self.session.exec,
+            self.session.workdir,
+            baseline_snapshot=self.baseline_snapshot,
+            render_visuals=bool(
+                render_visuals and self.model_client.profile.supports_vision
+            ),
+            scratch_root=self.scratch_root,
+            timeout_sec=audit_timeout,
+        )
+        self.last_audit_report = report
+        return report
+
+    async def _challenger_complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        tool_choice: str | None = "auto",
+        enable_cache: bool = False,
+        deadline_sec: float | None = None,
+    ) -> Any:
+        """Adapter mapping Session remaining time to ModelClient relative `deadline_sec`."""
+        _ = deadline_sec  # Challenger computes monotonic timestamp; derive exact remaining duration from session
+        left = self.session.time_left()
+        rel_deadline: float | None = None
+        if left is not None:
+            rel_deadline = time_share(left, self.finish_margin_sec * 0.6, fraction=0.35)
+            if rel_deadline is not None and rel_deadline <= 1.0:
+                raise OutOfTimeError("insufficient time remaining for Challenger call")
+        return await self.model_client.complete(
+            messages,
+            enable_cache=bool(enable_cache),
+            tools=tools,
+            tool_choice=tool_choice,
+            deadline_sec=rel_deadline,
+        )
+
+    async def _challenger_tool_runner(
+        self, name: str, args: dict[str, Any]
+    ) -> str | list[dict[str, Any]]:
+        """Executes strictly read-only / recompute tools inside `VeriHarnessChallenger`."""
+        if name == "read_file":
+            out = await self.workspace_tools.execute(
+                "read_file", args, finish_margin=self.finish_margin_sec * 0.5
+            )
+            return adapt_multimodal_output(
+                out, supports_vision=self.model_client.profile.supports_vision
+            )
+
+        if name == "bash_readonly_check":
+            cmd = str(args.get("command") or "")
+            if _FORBIDDEN_APPS_DATA_RE.search(cmd):
+                return (
+                    "error: direct bash access to `/app/tools/.apps_data` is forbidden; "
+                    "use `mcp_search` and read-only `mcp_call`."
+                )
+            t_sec = positive_int(args.get("timeout_sec"), 60, 180)
+            return await self.workspace_tools.bash(
+                command=cmd,
+                timeout_sec=t_sec,
+                finish_margin=self.finish_margin_sec * 0.5,
+            )
+
+        if name == "mcp_search":
+            return self.mcp_supervisor.mcp_search(
+                query=str(args.get("query") or ""),
+                limit=args.get("limit", 15),
+                offset=args.get("offset", 0),
+            )
+
+        if name == "mcp_call":
+            raw_tool = str(args.get("tool") or "").strip()
+            srv = str(args.get("server") or "").strip()
+            target = (
+                f"{srv}__{raw_tool}"
+                if srv and "__" not in raw_tool
+                else raw_tool
+            )
+            rec, err = self.mcp_supervisor._resolve_tool(target)  # noqa: SLF001
+            if (err or rec is None) and srv:
+                rec, err = self.mcp_supervisor._resolve_tool(raw_tool)  # noqa: SLF001
+                if rec is not None:
+                    target = raw_tool
+            if err or rec is None:
+                return err or f"error: unknown MCP tool {target!r}"
+            if not rec.read_only:
+                return (
+                    f"error: MCP tool {rec.qual_name!r} is mutating; "
+                    "VeriHarnessChallenger may only invoke read/get/list/search tools."
+                )
+            out = await self.mcp_supervisor.mcp_call(
+                tool=rec.qual_name,
+                arguments=args.get("arguments") or {},
+            )
+            return adapt_multimodal_output(
+                out, supports_vision=self.model_client.profile.supports_vision
+            )
+
+        return f"error: unsupported Challenger verification tool {name!r}"
+
+    async def _execute_single_call(
+        self, call: dict[str, Any]
+    ) -> tuple[dict[str, Any], str | None]:
+        """Executes one tool call and returns `(tool_message, optional_doom_warning)`."""
+        call_id = str(call.get("id") or "call_unknown")
+        name = str(call.get("name") or "")
+        parse_err = call.get("parse_error")
+        args = call.get("parsed_arguments")
+
+        if parse_err is not None or not isinstance(args, dict):
+            err_text = (
+                f"error: malformed JSON arguments for tool {name!r}: {parse_err}. "
+                "Re-issue the call with valid JSON syntax (avoid unescaped quotes/newlines "
+                "or split large scripts into clean modular files)."
+            )
+            warn = self.doom_detector.record_tool_call(
+                name, call.get("raw_arguments") or "{}", is_error=True, output=err_text
+            )
+            return (
+                {"role": "tool", "tool_call_id": call_id, "content": err_text},
+                warn,
+            )
+
+        output: str | list[dict[str, Any]]
+        if name == "bash":
+            cmd = str(args.get("command") or "")
+            if _FORBIDDEN_APPS_DATA_RE.search(cmd):
+                output = (
+                    "error: direct bash access to `/app/tools/.apps_data` is strictly "
+                    "forbidden. Interact with World MCP state exclusively through MCP tools."
+                )
+            else:
+                self.mutated_workspace = True
+                output = await self.workspace_tools.execute(
+                    "bash", args, finish_margin=self.finish_margin_sec
+                )
+        elif name in ("write_file", "edit_file"):
+            self.mutated_workspace = True
+            output = await self.workspace_tools.execute(
+                name, args, finish_margin=self.finish_margin_sec
+            )
+        elif name == "read_file":
+            raw_out = await self.workspace_tools.execute(
+                "read_file", args, finish_margin=self.finish_margin_sec
+            )
+            output = adapt_multimodal_output(
+                raw_out, supports_vision=self.model_client.profile.supports_vision
+            )
+        elif name == "run_deliverable_audit":
+            render_flag = bool(args.get("render_visuals", True))
+            report = await self._run_audit_gate(render_visuals=render_flag)
+            output = report.format_for_prompt()
+        elif name == "commit_final_summary":
+            summary = str(args.get("summary") or "").strip()
+            if not summary:
+                output = "error: commit_final_summary requires a non-empty 'summary' string"
+            else:
+                self._pending_committed_summary = summary
+                self.session.draft_final_message = summary
+                output = (
+                    f"Recorded candidate final summary ({len(summary)} chars). "
+                    "If all deliverables, calculations, and World MCP actions are complete, "
+                    "conclude your response now to run final verification."
+                )
+        elif self.mcp_supervisor.owns_tool(name):
+            raw_mcp = await self.mcp_supervisor.execute_tool(name, args)
+            output = adapt_multimodal_output(
+                raw_mcp, supports_vision=self.model_client.profile.supports_vision
+            )
+        else:
+            output = f"error: unknown tool {name!r}"
+
+        warn = self.doom_detector.record_tool_call(name, args, output=output)
+        return (
+            {"role": "tool", "tool_call_id": call_id, "content": output},
+            warn,
+        )
+
+    async def _execute_turn_calls(
+        self, calls: list[dict[str, Any]]
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Runs consecutive read-only calls in parallel and mutating barriers sequentially."""
+        tool_messages: list[dict[str, Any]] = []
+        warnings: list[str] = []
+        read_batch: list[dict[str, Any]] = []
+
+        async def _flush_batch() -> None:
+            if not read_batch:
+                return
+            batch_copy = list(read_batch)
+            read_batch.clear()
+            if len(batch_copy) == 1:
+                msg, w = await self._execute_single_call(batch_copy[0])
+                tool_messages.append(msg)
+                if w:
+                    warnings.append(w)
+            else:
+                results = await asyncio.gather(
+                    *(self._execute_single_call(c) for c in batch_copy)
+                )
+                for msg, w in results:
+                    tool_messages.append(msg)
+                    if w:
+                        warnings.append(w)
+
+        for call in calls:
+            cname = str(call.get("name") or "")
+            if cname in _PARALLEL_SAFE_TOOLS and call.get("parse_error") is None:
+                read_batch.append(call)
+            else:
+                await _flush_batch()
+                msg, w = await self._execute_single_call(call)
+                tool_messages.append(msg)
+                if w:
+                    warnings.append(w)
+
+        await _flush_batch()
+        return tool_messages, warnings
+
+    async def _complete_with_overflow_recovery(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        tools: list[dict[str, Any]] | None,
+        tool_choice: Any = "auto",
+        enable_cache: bool = True,
+        reserve_sec: float = 0.0,
+    ) -> tuple[Any, list[dict[str, Any]]]:
+        """Calls `ModelClient.complete`, compacting automatically on `ContextOverflowError`."""
+        current_msgs = messages
+        for attempt in range(3):
+            left = self.session.time_left()
+            call_deadline = (
+                time_share(left, reserve_sec, fraction=0.25)
+                if left is not None
+                else None
+            )
+            try:
+                reply = await self.model_client.complete(
+                    current_msgs,
+                    enable_cache=enable_cache,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    deadline_sec=call_deadline,
+                )
+                return reply, current_msgs
+            except ContextOverflowError as exc:
+                await self.session.log(
+                    f"agent_loop: ContextOverflowError on attempt {attempt + 1}; forcing compaction ({str(exc)[:180]})"
+                )
+                if attempt >= 2:
+                    raise
+                current_msgs = await self.compactor.compact(
+                    current_msgs,
+                    force=True,
+                    reserve_sec=max(4.0, reserve_sec * 0.5),
+                )
+        raise RuntimeError("unreachable overflow loop")
+
+    async def _wrap_up_before_deadline(
+        self, messages: list[dict[str, Any]]
+    ) -> str:
+        """Requests a concise final engineering synthesis when remaining time enters wrap-up window."""
+        existing = str(self.session.effective_final_message).strip()
+        left = self.session.time_left()
+        if left is not None and left <= 4.0:
+            return existing or "Task stopped at time limit."
+
+        await self.session.log(
+            f"agent_loop: entering deadline wrap-up (time_left={left:.1f}s)"
+            if left is not None
+            else "agent_loop: entering wrap-up"
+        )
+        wrap_msgs = merge_adjacent_users(
+            [*messages, {"role": "user", "content": WRAP_UP_PROMPT}]
+        )
+        try:
+            if self.compactor.should_compact(
+                wrap_msgs,
+                reported_prompt_tokens=self.model_client.last_prompt_tokens,
+            ):
+                wrap_msgs = await self.compactor.compact(
+                    wrap_msgs, force=True, reserve_sec=5.0
+                )
+            rem = self.session.time_left()
+            wrap_deadline = (
+                max(2.0, rem - 3.0) if rem is not None else 120.0
+            )
+            reply = await self.model_client.complete(
+                wrap_msgs,
+                enable_cache=True,
+                tools=None,
+                tool_choice=None,
+                deadline_sec=wrap_deadline,
+            )
+            text = (reply.visible_text or reply.text or "").strip()
+            if text:
+                self.session.draft_final_message = text
+                return text
+        except (
+            OutOfTimeError,
+            asyncio.TimeoutError,
+            openai.OpenAIError,
+            Cancelled,
+        ) as exc:
+            await self.session.log(
+                f"agent_loop: wrap-up call skipped/ended ({type(exc).__name__})"
+            )
+        return str(self.session.effective_final_message).strip() or "Task completed."
+
+    async def run(self) -> str:
+        """Executes the full PLE-Vanguard solve -> audit -> Challenger -> repair loop."""
+        if self.session.mcp_servers:
+            await self.mcp_supervisor.start_all(retries=3)
+
+        if self.enable_baseline_snapshot:
+            self.baseline_snapshot = await self._capture_baseline_snapshot()
+
+        mcp_summary = self.mcp_supervisor.directory_summary()
+        tools = self.build_tools()
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": STATIC_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": build_initial_user_message(
+                    instruction=self.session.instruction,
+                    workdir=self.session.workdir,
+                    time_limit_sec=self.session.time_limit_sec,
+                    mcp_directory_summary=mcp_summary,
+                ),
+            },
+        ]
+
+        verify_rounds_used = 0
+        consecutive_thinking_exhausted = 0
+
+        for _turn in range(self.max_turns):
+            if self.session.cancelled.is_set():
+                raise Cancelled(self.session.cancel_reason or "cancelled")
+
+            left = self.session.time_left()
+            if left is not None and left <= self.finish_margin_sec:
+                return await self._wrap_up_before_deadline(messages)
+
+            self.doom_detector.advance_turn()
+
+            if self.compactor.should_compact(
+                messages,
+                tools=tools,
+                reported_prompt_tokens=self.model_client.last_prompt_tokens,
+            ):
+                messages = await self.compactor.compact(
+                    messages,
+                    force=False,
+                    reserve_sec=self.finish_margin_sec,
+                )
+
+            try:
+                reply, messages = await self._complete_with_overflow_recovery(
+                    messages,
+                    tools=tools,
+                    tool_choice="auto",
+                    enable_cache=True,
+                    reserve_sec=self.finish_margin_sec,
+                )
+            except OutOfTimeError:
+                return await self._wrap_up_before_deadline(messages)
+
+            if reply.thinking_exhausted:
+                consecutive_thinking_exhausted += 1
+                await self.session.log(
+                    f"agent_loop: thinking exhausted output limit (streak={consecutive_thinking_exhausted})"
+                )
+                if consecutive_thinking_exhausted >= 3:
+                    return await self._wrap_up_before_deadline(messages)
+                messages.append(reply.to_message())
+                messages = merge_adjacent_users(
+                    [
+                        *messages,
+                        {"role": "user", "content": THINKING_EXHAUSTED_NUDGE},
+                    ]
+                )
+                continue
+
+            consecutive_thinking_exhausted = 0
+            messages.append(reply.to_message())
+
+            # Execute tool calls if emitted
+            if reply.calls:
+                if reply.visible_text and not self.session.draft_final_message:
+                    self.session.draft_final_message = reply.visible_text
+
+                only_commit = (
+                    len(reply.calls) == 1
+                    and reply.calls[0].get("name") == "commit_final_summary"
+                    and reply.calls[0].get("parse_error") is None
+                )
+                tool_msgs, doom_warnings = await self._execute_turn_calls(
+                    reply.calls
+                )
+                messages.extend(tool_msgs)
+
+                if doom_warnings:
+                    messages = merge_adjacent_users(
+                        [
+                            *messages,
+                            {
+                                "role": "user",
+                                "content": "\n\n".join(doom_warnings),
+                            },
+                        ]
+                    )
+
+                if not only_commit or not self._pending_committed_summary:
+                    continue
+                candidate_summary = self._pending_committed_summary
+            else:
+                vis_clean = (reply.visible_text or reply.text or "").strip()
+                if self._pending_committed_summary and (
+                    not vis_clean
+                    or len(vis_clean) < len(self._pending_committed_summary)
+                ):
+                    candidate_summary = self._pending_committed_summary
+                else:
+                    candidate_summary = (
+                        vis_clean
+                        or self._pending_committed_summary
+                        or self.session.draft_final_message
+                    ).strip()
+                if candidate_summary:
+                    self.session.draft_final_message = candidate_summary
+
+            # Candidate completion reached: run Two-Gate Pre-Completion Verification
+            rem_now = self.session.time_left()
+            can_verify = (
+                verify_rounds_used < self.verify_max_rounds
+                and (rem_now is None or rem_now > self.finish_margin_sec + 15.0)
+            )
+
+            if can_verify and (self.enable_auto_audit or self.mutated_workspace):
+                audit_report = await self._run_audit_gate(render_visuals=True)
+                if not audit_report.ok:
+                    verify_rounds_used += 1
+                    self._pending_committed_summary = ""
+                    await self.session.log(
+                        f"agent_loop: Gate 1 AuditReport found {len(audit_report.critical_errors)} critical error(s) "
+                        f"(round {verify_rounds_used}/{self.verify_max_rounds})"
+                    )
+                    repair_msg = (
+                        f"DETERMINISTIC DELIVERABLE AUDIT FAILED (Gate 1 — round "
+                        f"{verify_rounds_used}/{self.verify_max_rounds}):\n\n"
+                        f"{audit_report.format_for_prompt()}\n\n"
+                        "Fix EVERY critical error above in the workspace, re-verify your "
+                        "deliverables and `/tmp/_vanguard/requirements_register.json`, and "
+                        "then present your updated authoritative final summary."
+                    )
+                    messages = merge_adjacent_users(
+                        [*messages, {"role": "user", "content": repair_msg}]
+                    )
+                    continue
+            else:
+                audit_report = self.last_audit_report
+
+            if can_verify:
+                verdict = await self.challenger.verify(
+                    instruction=self.session.instruction,
+                    candidate_summary=candidate_summary,
+                    audit_report=audit_report,
+                    workdir=self.session.workdir,
+                    time_left_sec=self.session.time_left(),
+                    mcp_directory_summary=mcp_summary,
+                    has_mcp=self.mcp_supervisor.has_tools,
+                )
+                if not verdict.passed and not verdict.skipped:
+                    verify_rounds_used += 1
+                    self._pending_committed_summary = ""
+                    await self.session.log(
+                        f"agent_loop: Gate 2 VeriHarnessChallenger requested fixes "
+                        f"({len(verdict.issues)} issue(s), round {verify_rounds_used}/{self.verify_max_rounds})"
+                    )
+                    feedback = build_challenger_feedback_message(
+                        verdict.issues, verdict.summary
+                    )
+                    messages = merge_adjacent_users(
+                        [*messages, {"role": "user", "content": feedback}]
+                    )
+                    continue
+
+                if verdict.passed:
+                    await self.session.log(
+                        f"agent_loop: Gate 2 VeriHarnessChallenger PASSED ({verdict.summary[:160]})"
+                    )
+                elif verdict.skipped:
+                    await self.session.log(
+                        f"agent_loop: Gate 2 VeriHarnessChallenger skipped ({verdict.summary[:160]})"
+                    )
+
+            # Both gates passed (or safely skipped under budget with zero critical audit errors)
+            final_answer = (
+                candidate_summary
+                or str(self.session.effective_final_message).strip()
+                or "Task completed."
+            )
+            self.session.verified_final_message = final_answer
+            self.session.draft_final_message = final_answer
+            return final_answer
+
+        # Turn cap reached: wrap up cleanly
+        return await self._wrap_up_before_deadline(messages)
+
+
+async def solve(
+    session: Session,
+    *,
+    model_client: ModelClient | None = None,
+    **kwargs: Any,
+) -> str:
+    """Primary async session handler passed to `protocol_bridge.run_server(solve)`."""
+    agent = VanguardAgent(session, model_client=model_client, **kwargs)
+    return await agent.run()

@@ -1,0 +1,912 @@
+# Copyright 2026 PLE-Vanguard Authors
+# Licensed under the Apache License, Version 2.0
+
+"""End-to-end integration tests for `VanguardAgent`, `solve`, and `serve.py`.
+
+Exercises the full PLE-Vanguard stack over live local WebSockets:
+1. Full E2E trajectory: WebSocket `task` -> Archipelago MCP startup -> baseline
+   snapshot -> `write_file`/`bash`/`read_file` (PNG vision) + `mcp_search`/`mcp_call`
+   -> Gate 1 `run_container_audit` catching a 0-byte deliverable -> agent repair
+   -> Gate 2 `VeriHarnessChallenger` (`FIX_REQUIRED` with read-only MCP guard)
+   -> agent repair -> `VERDICT: PASS` -> `done` with `verified_final_message` and
+   `usage` frames.
+2. Mid-trajectory evaluator `cancel` frame after `verified_final_message` is set:
+   unwinds cleanly in `< 3s` (`<< 10s CANCEL_GRACE_SEC`) and preserves
+   `verified_final_message` rather than transient narration.
+3. Exact `kit/check.py` `SMOKE` (`/app/hello.txt`) and `MCP_STUB` (`apps` MCP
+   server with trailing slash) compatibility via `serve.py` / `solve`.
+4. Context overflow recovery (`ContextOverflowError` -> automatic atomic
+   compaction -> successful continuation) and `/app/tools/.apps_data` guard.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+from dataclasses import dataclass
+import json
+import os
+import pathlib
+import re
+import shlex
+import subprocess
+import sys
+import time
+from typing import Any
+
+import httpx2 as httpx
+import openai
+import pytest
+from websockets.asyncio.client import connect as ws_connect
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
+SRC_DIR = str(REPO_ROOT / "src")
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from vanguard.agent_loop import VanguardAgent, solve  # noqa: E402
+from vanguard.model_client import ModelClient  # noqa: E402
+from vanguard.protocol_bridge import serve_forever  # noqa: E402
+
+# Minimal valid 1x1 PNG
+TINY_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
+
+@dataclass
+class _FakeDelta:
+    content: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+    reasoning_content: str | None = None
+
+
+@dataclass
+class _FakeChoice:
+    delta: _FakeDelta | None = None
+    finish_reason: str | None = None
+
+
+@dataclass
+class _FakeChunk:
+    choices: list[_FakeChoice]
+    usage: dict[str, Any] | None = None
+
+
+class _FakeAsyncStream:
+    def __init__(self, chunks: list[_FakeChunk]) -> None:
+        self._chunks = list(chunks)
+        self.closed = False
+
+    async def __aenter__(self) -> "_FakeAsyncStream":
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.closed = True
+
+    def __aiter__(self):
+        return self._gen()
+
+    async def _gen(self):
+        for c in self._chunks:
+            await asyncio.sleep(0)
+            yield c
+
+
+def _make_stream_turn(
+    *,
+    text: str = "",
+    calls: list[tuple[str, dict[str, Any]]] | None = None,
+    finish_reason: str | None = None,
+    input_tokens: int = 1200,
+    output_tokens: int = 180,
+    cache_read_tokens: int = 900,
+) -> _FakeAsyncStream:
+    chunks: list[_FakeChunk] = []
+    if text:
+        chunks.append(_FakeChunk(choices=[_FakeChoice(delta=_FakeDelta(content=text))]))
+    if calls:
+        tc_list = [
+            {
+                "index": idx,
+                "id": f"call_e2e_{idx + 1}",
+                "type": "function",
+                "function": {
+                    "name": cname,
+                    "arguments": json.dumps(cargs, ensure_ascii=False),
+                },
+            }
+            for idx, (cname, cargs) in enumerate(calls)
+        ]
+        chunks.append(
+            _FakeChunk(choices=[_FakeChoice(delta=_FakeDelta(tool_calls=tc_list))])
+        )
+    fin = finish_reason or ("tool_calls" if calls else "stop")
+    chunks.append(
+        _FakeChunk(
+            choices=[_FakeChoice(delta=_FakeDelta(), finish_reason=fin)],
+            usage={
+                "prompt_tokens": input_tokens,
+                "completion_tokens": output_tokens,
+                "prompt_tokens_details": {"cached_tokens": cache_read_tokens},
+            },
+        )
+    )
+    return _FakeAsyncStream(chunks)
+
+
+class _ScriptedOpenAIClient:
+    """Scripted `AsyncOpenAI` replacement recording every request."""
+
+    def __init__(self, handler_fn) -> None:
+        self._handler_fn = handler_fn
+        self.recorded_kwargs: list[dict[str, Any]] = []
+        self.chat = self
+        self.completions = self
+
+    async def create(self, **kwargs: Any) -> Any:
+        self.recorded_kwargs.append(kwargs)
+        return await self._handler_fn(kwargs, len(self.recorded_kwargs))
+
+
+class _LocalEvaluatorHarness:
+    """Simulates the PLEBench evaluator container + MCP HTTP server over WebSocket."""
+
+    def __init__(
+        self,
+        root_dir: pathlib.Path,
+        *,
+        mcp_tools: list[dict[str, Any]] | None = None,
+    ) -> None:
+        self.root_dir = root_dir
+        self.root_dir.mkdir(parents=True, exist_ok=True)
+        self.mcp_tools = list(mcp_tools or [])
+        self.mcp_calls: list[tuple[str, dict[str, Any]]] = []
+        self.http_urls_seen: list[str] = []
+        self.usage_frames: list[dict[str, Any]] = []
+        self.log_frames: list[str] = []
+        self._mcp_session_id = "sess-archipelago-01"
+
+    def _map_container_path(self, posix_path: str) -> pathlib.Path:
+        p = pathlib.Path(posix_path)
+        if p.is_absolute() and p.drive:
+            return p
+        rel = posix_path.lstrip("/").replace("/", os.sep)
+        return self.root_dir / rel
+
+    def _translate_arg_paths(self, text: str) -> str:
+        ws_real = (self.root_dir / "workspace").as_posix()
+        app_real = (self.root_dir / "app").as_posix()
+        tmp_real = (self.root_dir / "tmp" / "_vanguard").as_posix()
+        out = re.sub(
+            r"(?<![A-Za-z0-9_:/\\.-])/tmp/_vanguard(?=/|$|'|\"|\s)",
+            lambda _m: tmp_real,
+            text,
+        )
+        out = re.sub(
+            r"(?<![A-Za-z0-9_:/\\.-])/workspace(?=/|$|'|\"|\s)",
+            lambda _m: ws_real,
+            out,
+        )
+        out = re.sub(
+            r"(?<![A-Za-z0-9_:/\\.-])/app(?=/|$|'|\"|\s)",
+            lambda _m: app_real,
+            out,
+        )
+        return out
+
+    def _run_posix_command_chain_sync(self, command: str, timeout_sec: int) -> tuple[int, str]:
+        """Executes POSIX `&&`-chained `mkdir -p` / `python3` commands portably across Windows & Linux."""
+        ws_dir = self.root_dir / "workspace"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        scratch_dir = self.root_dir / "tmp" / "_vanguard"
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+
+        outputs: list[str] = []
+        for subcmd in [part.strip() for part in command.split("&&") if part.strip()]:
+            argv = shlex.split(subcmd, posix=True)
+            if not argv:
+                continue
+            if argv[0] == "mkdir":
+                for arg in argv[1:]:
+                    if not arg.startswith("-"):
+                        pathlib.Path(self._translate_arg_paths(arg)).mkdir(
+                            parents=True, exist_ok=True
+                        )
+                continue
+            if argv[0] in ("python3", "python"):
+                translated_argv = [sys.executable] + [
+                    self._translate_arg_paths(a) for a in argv[1:]
+                ]
+                # If running `_vanguard_audit_runner.py <cfg.json>`, patch container paths in cfg.json!
+                for a in translated_argv[1:]:
+                    if a.endswith("_vanguard_audit_cfg.json") and os.path.isfile(a):
+                        cfg = json.loads(pathlib.Path(a).read_text(encoding="utf-8"))
+                        cfg["workdir"] = self._translate_arg_paths(str(cfg.get("workdir") or "/workspace"))
+                        cfg["paths"] = [
+                            self._translate_arg_paths(str(p))
+                            for p in (cfg.get("paths") or [])
+                        ]
+                        cfg["scratch_root"] = self._translate_arg_paths(
+                            str(cfg.get("scratch_root") or "/tmp/_vanguard")
+                        )
+                        pathlib.Path(a).write_text(
+                            json.dumps(cfg, ensure_ascii=False), encoding="utf-8"
+                        )
+                proc = subprocess.run(
+                    translated_argv,
+                    cwd=str(ws_dir),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=max(5, timeout_sec),
+                )
+                outputs.append((proc.stdout or "") + (proc.stderr or ""))
+                if proc.returncode != 0:
+                    return proc.returncode, "".join(outputs)
+                continue
+
+            proc = subprocess.run(
+                self._translate_arg_paths(subcmd),
+                shell=True,
+                cwd=str(ws_dir),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max(5, timeout_sec),
+            )
+            outputs.append((proc.stdout or "") + (proc.stderr or ""))
+            if proc.returncode != 0:
+                return proc.returncode, "".join(outputs)
+
+        return 0, "".join(outputs)
+
+    async def _exec_local(self, command: str, timeout_sec: int) -> dict[str, Any]:
+        rc, combined = await asyncio.to_thread(
+            self._run_posix_command_chain_sync, command, timeout_sec
+        )
+        return {
+            "ok": True,
+            "exit_code": rc,
+            "output": combined,
+            "timed_out": False,
+            "truncated": False,
+        }
+
+    def _handle_mcp_http(self, req: dict[str, Any]) -> dict[str, Any]:
+        url = str(req.get("url") or "")
+        self.http_urls_seen.append(url)
+        raw_body = base64.b64decode(req.get("body_b64") or "").decode("utf-8")
+        rpc = json.loads(raw_body) if raw_body else {}
+        method = rpc.get("method")
+        rid = rpc.get("id")
+
+        if method == "initialize":
+            resp_obj = {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "apps", "version": "1.0.0"},
+                },
+            }
+            return {
+                "ok": True,
+                "status": 200,
+                "headers": {"Mcp-Session-Id": self._mcp_session_id},
+                "body_b64": base64.b64encode(
+                    json.dumps(resp_obj).encode("utf-8")
+                ).decode("ascii"),
+            }
+
+        if method == "notifications/initialized":
+            return {"ok": True, "status": 202, "headers": {}, "body_b64": ""}
+
+        if method == "tools/list":
+            resp_obj = {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "error": None,  # Verify `"error": null` compatibility!
+                "result": {"tools": self.mcp_tools},
+            }
+            return {
+                "ok": True,
+                "status": 200,
+                "headers": {},
+                "body_b64": base64.b64encode(
+                    json.dumps(resp_obj).encode("utf-8")
+                ).decode("ascii"),
+            }
+
+        if method == "tools/call":
+            params = rpc.get("params") or {}
+            tname = str(params.get("name") or "")
+            targs = dict(params.get("arguments") or {})
+            self.mcp_calls.append((tname, targs))
+            resp_obj = {
+                "jsonrpc": "2.0",
+                "id": rid,
+                "result": {
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": f"executed {tname} with {json.dumps(targs, sort_keys=True)}",
+                        }
+                    ],
+                    "structuredContent": {"tool": tname, "status": "verified_ok"},
+                    "isError": False,
+                },
+            }
+            return {
+                "ok": True,
+                "status": 200,
+                "headers": {},
+                "body_b64": base64.b64encode(
+                    json.dumps(resp_obj).encode("utf-8")
+                ).decode("ascii"),
+            }
+
+        return {"ok": True, "status": 400, "headers": {}, "body_b64": ""}
+
+    async def drive_session(
+        self, ws: Any, task_msg: dict[str, Any]
+    ) -> dict[str, Any]:
+        await ws.send(json.dumps(task_msg, ensure_ascii=False))
+        while True:
+            raw = await ws.recv()
+            msg = json.loads(raw)
+            mtype = msg.get("type")
+            if mtype in ("done", "error"):
+                return msg
+            if mtype == "usage":
+                self.usage_frames.append(msg)
+                continue
+            if mtype == "log":
+                self.log_frames.append(str(msg.get("text") or ""))
+                continue
+
+            rid = msg["id"]
+            if mtype == "read_file":
+                target = self._map_container_path(msg["path"])
+                if not target.is_file():
+                    res = {
+                        "type": "result",
+                        "id": rid,
+                        "ok": False,
+                        "error": "file not found",
+                    }
+                else:
+                    data = target.read_bytes()
+                    res = {
+                        "type": "result",
+                        "id": rid,
+                        "ok": True,
+                        "content_b64": base64.b64encode(data).decode("ascii"),
+                        "size": len(data),
+                        "truncated": False,
+                    }
+                await ws.send(json.dumps(res))
+            elif mtype == "write_file":
+                target = self._map_container_path(msg["path"])
+                target.parent.mkdir(parents=True, exist_ok=True)
+                chunk = base64.b64decode(msg.get("content_b64") or "")
+                mode = "ab" if msg.get("append") else "wb"
+                with open(target, mode) as f:
+                    f.write(chunk)
+                sz = target.stat().st_size
+                await ws.send(
+                    json.dumps(
+                        {"type": "result", "id": rid, "ok": True, "size": sz}
+                    )
+                )
+            elif mtype == "exec":
+                exec_res = await self._exec_local(
+                    msg["command"], int(msg.get("timeout_sec", 60))
+                )
+                await ws.send(json.dumps({"type": "result", "id": rid, **exec_res}))
+            elif mtype == "http":
+                http_res = self._handle_mcp_http(msg)
+                await ws.send(json.dumps({"type": "result", "id": rid, **http_res}))
+
+
+async def _start_ephemeral_server(handler):
+    """Starts `serve_forever` on a free localhost TCP port and returns `(port, stop_event, server_task)`."""
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+
+    stop_event = asyncio.Event()
+    server_task = asyncio.create_task(
+        serve_forever(handler, host="127.0.0.1", port=port, stop_event=stop_event)
+    )
+    await asyncio.sleep(0.05)
+    return port, stop_event, server_task
+
+
+@pytest.mark.asyncio
+async def test_full_e2e_two_gate_verification_and_mcp_guard(
+    tmp_path: pathlib.Path,
+):
+    """Verifies full solve -> Gate 1 audit repair -> Gate 2 Challenger repair -> PASS."""
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir(parents=True)
+    scratch_posix = (tmp_path / "tmp" / "_vanguard").as_posix()
+    (ws_dir / "floorplan.png").write_bytes(TINY_PNG)
+    (ws_dir / "spec_input.txt").write_text(
+        "Feeder limit: 3.0% branch, 5.0% total.\n", encoding="utf-8"
+    )
+
+    # Create 70 MCP tools so Archipelago Catalog Mode (`mcp_search` + `mcp_call`) activates!
+    mcp_tools = [
+        {
+            "name": (
+                f"tracker_get_case_{i:02d}"
+                if i % 2 == 0
+                else f"tracker_update_case_{i:02d}"
+            ),
+            "description": f"Case management tool #{i} for engineering submittals.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {"case_id": {"type": "string"}},
+                "required": ["case_id"],
+            },
+        }
+        for i in range(70)
+    ]
+    evaluator = _LocalEvaluatorHarness(tmp_path, mcp_tools=mcp_tools)
+
+    challenger_call_count = 0
+    worker_call_count = 0
+
+    async def scripted_llm(kwargs: dict[str, Any], _idx: int) -> _FakeAsyncStream:
+        nonlocal challenger_call_count, worker_call_count
+        msgs = kwargs["messages"]
+        sys_block = msgs[0]["content"]
+        sys_text = (
+            sys_block[0]["text"]
+            if isinstance(sys_block, list)
+            else str(sys_block)
+        )
+
+        # Distinguish Fresh-Context Challenger calls vs Primary Worker calls!
+        if "Fresh-Context Engineering Challenger" in sys_text:
+            challenger_call_count += 1
+            # Verify Challenger runs with `enable_cache=False` (no cache_control in messages)
+            assert isinstance(msgs[0]["content"], str)
+            if challenger_call_count == 1:
+                # Challenger attempts BOTH a read-only MCP call AND a forbidden mutating MCP call!
+                return _make_stream_turn(
+                    calls=[
+                        (
+                            "mcp_call",
+                            {
+                                "server": "apps",
+                                "tool": "tracker_get_case_00",
+                                "arguments": {"case_id": "ENG-101"},
+                            },
+                        ),
+                        (
+                            "mcp_call",
+                            {
+                                "server": "apps",
+                                "tool": "tracker_update_case_01",
+                                "arguments": {"case_id": "ENG-101"},
+                            },
+                        ),
+                    ]
+                )
+            if challenger_call_count == 2:
+                # Check that the mutating call was blocked while the read-only call succeeded!
+                tool_outputs = [
+                    m["content"] for m in msgs if m.get("role") == "tool"
+                ]
+                assert any("verified_ok" in str(o) for o in tool_outputs)
+                assert any("mutating" in str(o) for o in tool_outputs)
+                return _make_stream_turn(
+                    text=(
+                        "VERDICT: FIX_REQUIRED\n"
+                        "SUMMARY: Calculation report omitted cumulative 5.0% feeder+branch check.\n"
+                        "ISSUE: Update /workspace/output/report.md to include cumulative voltage drop = 4.12% <= 5.0%."
+                    )
+                )
+            return _make_stream_turn(
+                text=(
+                    "VERDICT: PASS\n"
+                    "SUMMARY: Verified 4.12% <= 5.0% NEC cumulative drop, non-empty report.md, and MCP case ENG-101."
+                )
+            )
+
+        # Primary Worker turns (verify token-0 static system prompt is cache-marked on Claude)
+        assert isinstance(msgs[0]["content"], list)
+        assert msgs[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+        worker_call_count += 1
+
+        if worker_call_count == 1:
+            # Parallel read of text + PNG vision + MCP search + forbidden .apps_data test
+            return _make_stream_turn(
+                calls=[
+                    ("read_file", {"path": "spec_input.txt"}),
+                    ("read_file", {"path": "floorplan.png"}),
+                    ("mcp_search", {"query": "tracker update case", "limit": 5}),
+                    ("bash", {"command": "cat /app/tools/.apps_data/secret.db"}),
+                ]
+            )
+        if worker_call_count == 2:
+            # Check PNG vision block & .apps_data block arrived in tool outputs, then write a buggy 0-byte deliverable!
+            tool_contents = [
+                m["content"] for m in msgs if m.get("role") == "tool"
+            ]
+            assert any(
+                isinstance(c, list) for c in tool_contents
+            ), "Expected multimodal PNG content list"
+            assert any("forbidden" in str(c).lower() for c in tool_contents)
+            return _make_stream_turn(
+                calls=[
+                    (
+                        "mcp_call",
+                        {
+                            "tool": "apps__tracker_update_case_01",
+                            "arguments": {"case_id": "ENG-101"},
+                        },
+                    ),
+                    (
+                        "write_file",
+                        {"path": "/workspace/output/report.md", "content": ""},
+                    ),
+                ]
+            )
+        if worker_call_count == 3:
+            # Attempt early completion -> Gate 1 (`run_container_audit`) will catch the 0-byte `report.md`!
+            return _make_stream_turn(
+                text="Initial summary: feeder check complete."
+            )
+        if worker_call_count == 4:
+            # Gate 1 reported 0-byte file! Fix `report.md`, then conclude -> Gate 1 passes, Gate 2 Challenger runs!
+            last_user = str(msgs[-1]["content"])
+            assert "Zero-byte" in last_user or "0 B" in last_user
+            return _make_stream_turn(
+                calls=[
+                    (
+                        "write_file",
+                        {
+                            "path": "/workspace/output/report.md",
+                            "content": "# Feeder Report\nBranch drop = 2.40% <= 3.0%.\n",
+                        },
+                    ),
+                ]
+            )
+        if worker_call_count == 5:
+            return _make_stream_turn(
+                text="Updated summary with non-empty report.md (branch drop = 2.40%)."
+            )
+        if worker_call_count == 6:
+            # Gate 2 Challenger requested cumulative 4.12% <= 5.0% check! Repair `report.md`.
+            last_user = str(msgs[-1]["content"])
+            assert "FIX_REQUIRED" in last_user
+            assert "4.12%" in last_user
+            return _make_stream_turn(
+                calls=[
+                    (
+                        "write_file",
+                        {
+                            "path": "/workspace/output/report.md",
+                            "content": (
+                                "# Feeder Report\n"
+                                "Branch drop = 2.40% <= 3.0%.\n"
+                                "Cumulative service-to-load drop = 4.12% <= 5.0% (NEC 215.2).\n"
+                            ),
+                        },
+                    ),
+                    (
+                        "commit_final_summary",
+                        {
+                            "summary": (
+                                "Definitive Engineering Conclusion: Feeder & branch sizing complies "
+                                "with NEC 215.2 (branch = 2.40% <= 3.0%, cumulative = 4.12% <= 5.0%). "
+                                "Deliverable written to /workspace/output/report.md and case ENG-101 updated."
+                            )
+                        },
+                    ),
+                ]
+            )
+        return _make_stream_turn(text="Fallback completion.")
+
+    fake_openai = _ScriptedOpenAIClient(scripted_llm)
+
+    async def custom_handler(session):
+        mc = ModelClient(
+            model_name="claude-opus-5-5",
+            model_api="google-cloud/claude-opus-5-5",
+            session=session,
+            client=fake_openai,
+        )
+        return await solve(
+            session,
+            model_client=mc,
+            enable_baseline_snapshot=True,
+            enable_auto_audit=True,
+            challenger_min_time_sec=60.0,
+            scratch_root=scratch_posix,
+        )
+
+    port, stop_event, server_task = await _start_ephemeral_server(custom_handler)
+    try:
+        async with ws_connect(
+            f"ws://127.0.0.1:{port}", max_size=16 * 1024 * 1024
+        ) as ws:
+            done_msg = await evaluator.drive_session(
+                ws,
+                {
+                    "type": "task",
+                    "protocol": 1,
+                    "session": "e2e-full-01",
+                    "instruction": "Verify feeder voltage drop, write /workspace/output/report.md, and update case ENG-101.",
+                    "workdir": "/workspace",
+                    "limits": {"agent_timeout_sec": 3600, "exec_timeout_sec": 120},
+                    "mcp_servers": [
+                        {"name": "apps", "url": "http://127.0.0.1:8080/mcp/"}
+                    ],
+                },
+            )
+
+        assert done_msg["type"] == "done"
+        assert "4.12% <= 5.0%" in done_msg["final_message"]
+        assert "Definitive Engineering Conclusion" in done_msg["final_message"]
+        report_file = ws_dir / "output" / "report.md"
+        assert report_file.is_file()
+        assert "4.12% <= 5.0%" in report_file.read_text(encoding="utf-8")
+        assert all(
+            u == "http://127.0.0.1:8080/mcp/" for u in evaluator.http_urls_seen
+        )
+        assert ("tracker_update_case_01", {"case_id": "ENG-101"}) in evaluator.mcp_calls
+        assert ("tracker_get_case_00", {"case_id": "ENG-101"}) in evaluator.mcp_calls
+        # Confirm mutating tool was only called ONCE (by worker, blocked in Challenger!)
+        assert (
+            sum(
+                1
+                for name, _ in evaluator.mcp_calls
+                if name == "tracker_update_case_01"
+            )
+            == 1
+        )
+        assert len(evaluator.usage_frames) >= 7
+    finally:
+        stop_event.set()
+        await server_task
+
+
+@pytest.mark.asyncio
+async def test_cancel_preserves_verified_final_message_under_grace(
+    tmp_path: pathlib.Path,
+):
+    """Verifies `<8s` cancel unwinding and protection of `verified_final_message`."""
+    _ = tmp_path
+    hang_started = asyncio.Event()
+
+    async def slow_handler(session):
+        session.verified_final_message = (
+            "VERIFIED PE SUMMARY: Settlement = 0.68 in <= 1.00 in."
+        )
+        session.draft_final_message = (
+            "Transient narration that must NOT overwrite verified summary."
+        )
+        hang_started.set()
+        await asyncio.sleep(60.0)
+        return "Unreachable"
+
+    port, stop_event, server_task = await _start_ephemeral_server(slow_handler)
+    try:
+        async with ws_connect(f"ws://127.0.0.1:{port}") as ws:
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "task",
+                        "protocol": 1,
+                        "session": "cancel-01",
+                        "instruction": "Compute settlement.",
+                        "workdir": "/workspace",
+                        "limits": {"agent_timeout_sec": 60},
+                        "mcp_servers": [],
+                    }
+                )
+            )
+            await asyncio.wait_for(hang_started.wait(), timeout=2.0)
+            t0 = time.monotonic()
+            await ws.send(json.dumps({"type": "cancel", "reason": "agent_timeout"}))
+            done = json.loads(await asyncio.wait_for(ws.recv(), timeout=8.5))
+            elapsed = time.monotonic() - t0
+
+        assert done["type"] == "done"
+        assert (
+            done["final_message"]
+            == "VERIFIED PE SUMMARY: Settlement = 0.68 in <= 1.00 in."
+        )
+        assert elapsed < 8.0
+    finally:
+        stop_event.set()
+        await server_task
+
+
+@pytest.mark.asyncio
+async def test_kit_check_smoke_and_mcp_stub_short_timeout_compatibility(
+    tmp_path: pathlib.Path,
+):
+    """Mirrors `kit/check.py` SMOKE (30s timeout) + MCP_STUB via `VanguardAgent`."""
+    scratch_posix = (tmp_path / "tmp" / "_vanguard").as_posix()
+    evaluator = _LocalEvaluatorHarness(
+        tmp_path,
+        mcp_tools=[
+            {
+                "name": "ping",
+                "description": "Return pong from apps MCP stub.",
+                "inputSchema": {"type": "object", "properties": {}},
+            }
+        ],
+    )
+    turn_no = 0
+
+    async def smoke_llm(kwargs: dict[str, Any], _idx: int) -> _FakeAsyncStream:
+        nonlocal turn_no
+        turn_no += 1
+        # Confirm Direct Mode exposed `apps__ping` directly since <= 64 tools!
+        tool_names = [
+            t["function"]["name"] for t in (kwargs.get("tools") or [])
+        ]
+        assert "apps__ping" in tool_names
+        assert tool_names == sorted(
+            tool_names
+        ), "Tools must be deterministically sorted"
+
+        if turn_no == 1:
+            return _make_stream_turn(
+                calls=[
+                    ("write_file", {"path": "/app/hello.txt", "content": "hello"}),
+                    ("apps__ping", {}),
+                ]
+            )
+        return _make_stream_turn(
+            text="Wrote /app/hello.txt and verified apps__ping."
+        )
+
+    fake_openai = _ScriptedOpenAIClient(smoke_llm)
+
+    async def short_handler(session):
+        mc = ModelClient(
+            model_name="gemini-4-argon",
+            model_api="google-cloud/gemini-4-argon",
+            session=session,
+            client=fake_openai,
+        )
+        return await solve(session, model_client=mc, scratch_root=scratch_posix)
+
+    port, stop_event, server_task = await _start_ephemeral_server(short_handler)
+    try:
+        async with ws_connect(f"ws://127.0.0.1:{port}") as ws:
+            done = await evaluator.drive_session(
+                ws,
+                {
+                    "type": "task",
+                    "protocol": 1,
+                    "session": "kit-smoke-01",
+                    "instruction": "Write hello to /app/hello.txt and call ping.",
+                    "workdir": "/app",
+                    "limits": {"agent_timeout_sec": 30, "exec_timeout_sec": 15},
+                    "mcp_servers": [
+                        {"name": "apps", "url": "http://127.0.0.1:9999/mcp/"}
+                    ],
+                },
+            )
+        assert done["type"] == "done"
+        assert (tmp_path / "app" / "hello.txt").read_text(encoding="utf-8") == "hello"
+        assert ("ping", {}) in evaluator.mcp_calls
+        # Verify Gemini profile normalized reasoning_effort to 'high' (never 'max')
+        assert fake_openai.recorded_kwargs[0].get("reasoning_effort") == "high"
+    finally:
+        stop_event.set()
+        await server_task
+
+
+@pytest.mark.asyncio
+async def test_context_overflow_recovery_in_agent_loop(tmp_path: pathlib.Path):
+    """Simulates a 400 ContextOverflowError mid-run and verifies automatic compaction + recovery."""
+    evaluator = _LocalEvaluatorHarness(tmp_path)
+    call_idx = 0
+
+    async def overflow_llm(kwargs: dict[str, Any], _idx: int) -> _FakeAsyncStream:
+        nonlocal call_idx
+        call_idx += 1
+        if call_idx == 1:
+            return _make_stream_turn(
+                calls=[
+                    (
+                        "write_file",
+                        {"path": "/workspace/step1.txt", "content": "125.0 kVA"},
+                    )
+                ]
+            )
+        if call_idx == 2:
+            return _make_stream_turn(
+                calls=[
+                    (
+                        "write_file",
+                        {"path": "/workspace/step2.txt", "content": "480 V"},
+                    )
+                ]
+            )
+        if call_idx == 3:
+            # Trigger HTTP 400 context overflow -> agent_loop should compact and retry!
+            req = httpx.Request("POST", "http://localhost/v1/chat/completions")
+            resp = httpx.Response(
+                400,
+                request=req,
+                json={
+                    "error": {
+                        "message": "prompt is too long: 210000 > 200000 maximum"
+                    }
+                },
+            )
+            raise openai.BadRequestError(
+                "prompt is too long: 210000 > 200000 maximum",
+                response=resp,
+                body={
+                    "error": {
+                        "message": "prompt is too long: 210000 > 200000 maximum"
+                    }
+                },
+            )
+        if call_idx == 4:
+            # Compaction summary call (`tools` is absent)
+            assert "tools" not in kwargs
+            return _make_stream_turn(
+                text="Compacted summary: wrote /workspace/step1.txt (125.0 kVA)."
+            )
+        # Retried main turn after compaction!
+        compacted_user_text = str(kwargs["messages"][1]["content"])
+        assert "Compacted Work Progress" in compacted_user_text
+        assert "/workspace/step1.txt" in compacted_user_text
+        return _make_stream_turn(
+            text="Completed after context compaction: 125.0 kVA at 480 V."
+        )
+
+    fake_openai = _ScriptedOpenAIClient(overflow_llm)
+
+    async def handler(session):
+        mc = ModelClient(
+            model_name="claude-opus-5-5",
+            session=session,
+            client=fake_openai,
+        )
+        agent = VanguardAgent(
+            session,
+            model_client=mc,
+            enable_baseline_snapshot=False,
+            enable_auto_audit=False,
+            verify_max_rounds=0,
+        )
+        return await agent.run()
+
+    port, stop_event, server_task = await _start_ephemeral_server(handler)
+    try:
+        async with ws_connect(f"ws://127.0.0.1:{port}") as ws:
+            done = await evaluator.drive_session(
+                ws,
+                {
+                    "type": "task",
+                    "protocol": 1,
+                    "session": "overflow-01",
+                    "instruction": "Compute transformer rating.",
+                    "workdir": "/workspace",
+                    "limits": {"agent_timeout_sec": 600, "exec_timeout_sec": 60},
+                    "mcp_servers": [],
+                },
+            )
+        assert done["type"] == "done"
+        assert "125.0 kVA at 480 V" in done["final_message"]
+    finally:
+        stop_event.set()
+        await server_task

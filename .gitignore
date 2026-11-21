@@ -1,0 +1,11 @@
+*.env
+local.env
+*.key
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+.pytest_cache/
+*.tmp
+.DS_Store
+Thumbs.db

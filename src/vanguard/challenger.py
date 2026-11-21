@@ -1,0 +1,744 @@
+"""Fresh-Context Consensus Challenger & Targeted Recompute Verifier (`VeriHarness`).
+
+Adapts `google-research/veriharness` (`arXiv:2610.00972`) for Pareto-optimal
+single-model verification in PLE:
+- Runs in a brand-new `messages` list (`enable_cache=False`) so main-loop context
+  biases and sunk-cost assumptions cannot leak into verification, and main-loop
+  prompt caches are never polluted.
+- Exposes ONLY safe read/recompute verification tools (`read_file`,
+  `bash_readonly_check`, `mcp_search`, `mcp_call`).
+- Fixes upstream `plan-verify` critical bug: NEVER treats an empty, timed-out,
+  or unparsed response as `passed=True`! Requires an explicit `VERDICT: PASS`
+  AND zero unresolved `AuditReport.critical_errors`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+import inspect
+import json
+import re
+import time
+from typing import Any, Callable
+
+from .container_audit import AuditReport
+from .prompts import CHALLENGER_SYSTEM_PROMPT
+
+
+@dataclass
+class ChallengerVerdict:
+    """Outcome of a Fresh-Context VeriHarnessChallenger verification pass."""
+
+    passed: bool
+    skipped: bool
+    issues: list[str] = field(default_factory=list)
+    summary: str = ""
+
+
+# Deterministically sorted by function.name; zero `strict` flags for Opus 5.5 compatibility.
+CHALLENGER_VERIFICATION_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "bash_readonly_check",
+            "description": (
+                "Run a read-only shell inspection or independent Python recomputation "
+                "script strictly inside `/tmp/_vanguard/`. Must NEVER modify deliverable "
+                "directories or access `/app/tools/.apps_data/`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Read-only verification command or `/tmp/_vanguard/` Python check.",
+                    },
+                    "timeout_sec": {
+                        "type": "integer",
+                        "description": "Timeout in seconds (default 60, max 180).",
+                    },
+                },
+                "required": ["command"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_call",
+            "description": (
+                "Invoke a read-only MCP query/get/list tool to verify World MCP application "
+                "state (e.g., checking sent emails, closed tickets/cases, created work packages). "
+                "Do NOT invoke destructive or duplicate-creating mutations during verification."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {
+                        "type": "string",
+                        "description": "Optional MCP server name if multiple servers exist.",
+                    },
+                    "tool": {
+                        "type": "string",
+                        "description": "Exact MCP tool name to call.",
+                    },
+                    "arguments": {
+                        "type": "object",
+                        "description": "JSON object arguments for the MCP tool.",
+                    },
+                },
+                "required": ["tool"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mcp_search",
+            "description": "Search available World MCP tools by keyword or namespace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Keywords matching tool names or descriptions.",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "Pagination offset (default 0).",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": (
+                "Read a workspace file, `/tmp/_vanguard/` register JSON, or inspect a "
+                "rendered PNG image in `/tmp/_vanguard/renders/*.png`."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Absolute path to text file or rendered PNG/JPEG/WEBP image.",
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "1-based starting line number for text files.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum number of lines to read.",
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+]
+
+_ALLOWED_TOOL_NAMES = frozenset(
+    t["function"]["name"] for t in CHALLENGER_VERIFICATION_TOOLS
+)
+
+_VERDICT_RE = re.compile(
+    r"(?im)^\s*(?:[-*•]\s*)?(?:\*\*|#+\s*)?VERDICT(?:\*\*)?\s*:\s*(?:\*\*)?(PASS|FIX_REQUIRED|FAIL)\b"
+)
+_ISSUE_LINE_RE = re.compile(
+    r"(?im)^\s*(?:[-*•]|\d+[.)])?\s*(?:\*\*)?ISSUE(?:\s*#?\d+)?(?:\*\*)?\s*:\s*(.+)$"
+)
+_SUMMARY_LINE_RE = re.compile(
+    r"(?im)^\s*(?:\*\*|#+\s*)?SUMMARY(?:\*\*)?\s*:\s*(.+)$"
+)
+_FORBIDDEN_APPS_DATA_RE = re.compile(r"/app/tools/\.apps_data\b")
+
+
+def _extract_visible_text(content: Any) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if isinstance(block, str):
+                parts.append(block)
+            elif isinstance(block, dict):
+                btype = block.get("type", "")
+                if btype in ("text", "output_text", "") and isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+            else:
+                btype = getattr(block, "type", "")
+                btext = getattr(block, "text", None)
+                if btype in ("text", "output_text", "") and isinstance(btext, str):
+                    parts.append(btext)
+        return "\n".join(parts)
+    return str(content)
+
+
+def _sanitize_json_arguments(raw_args: Any) -> tuple[str, dict[str, Any]]:
+    """Ensure tool_call arguments stored in history are valid JSON and parsed as dict."""
+    if isinstance(raw_args, dict):
+        return json.dumps(raw_args, ensure_ascii=False), dict(raw_args)
+    if isinstance(raw_args, str):
+        stripped = raw_args.strip()
+        if not stripped:
+            return "{}", {}
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, dict):
+                return json.dumps(parsed, ensure_ascii=False), parsed
+            return json.dumps({"value": parsed}, ensure_ascii=False), {"value": parsed}
+        except json.JSONDecodeError:
+            return json.dumps({"_raw_invalid_json": stripped[:500]}, ensure_ascii=False), {}
+    return "{}", {}
+
+
+def _normalize_tool_calls(raw_calls: Any) -> list[dict[str, Any]]:
+    if not raw_calls:
+        return []
+    normalized: list[dict[str, Any]] = []
+    for idx, tc in enumerate(raw_calls):
+        if isinstance(tc, dict):
+            call_id = str(tc.get("id") or f"challenger_call_{idx + 1}")
+            fn = tc.get("function") or {}
+            if isinstance(fn, dict):
+                name = str(fn.get("name") or tc.get("name") or "")
+                raw_args = fn.get("arguments", tc.get("arguments", "{}"))
+            else:
+                name = str(getattr(fn, "name", "") or tc.get("name") or "")
+                raw_args = getattr(fn, "arguments", tc.get("arguments", "{}"))
+            extra_content = tc.get("extra_content")
+        else:
+            call_id = str(getattr(tc, "id", None) or f"challenger_call_{idx + 1}")
+            fn = getattr(tc, "function", None)
+            if fn is not None:
+                name = str(getattr(fn, "name", "") or "")
+                raw_args = getattr(fn, "arguments", "{}")
+            else:
+                name = str(getattr(tc, "name", "") or "")
+                raw_args = getattr(tc, "arguments", "{}")
+            extra_content = getattr(tc, "extra_content", None)
+
+        args_json, args_dict = _sanitize_json_arguments(raw_args)
+        entry: dict[str, Any] = {
+            "id": call_id,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": args_json,
+            },
+            "_parsed_args": args_dict,
+        }
+        if extra_content is not None:
+            entry["extra_content"] = extra_content
+        normalized.append(entry)
+    return normalized
+
+
+def _normalize_completion_response(raw: Any) -> tuple[dict[str, Any], str, list[dict[str, Any]]] | None:
+    """Duck-type response from ModelClient or test mocks into (assistant_msg, text, tool_calls)."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        return {"role": "assistant", "content": raw}, raw, []
+
+    # Unwrap StreamReply (`to_message()`), OpenAI ChatCompletion (`choices[0].message`), or wrapper `.message`
+    target = raw
+    if hasattr(target, "to_message") and callable(getattr(target, "to_message")):
+        target = target.to_message()
+    elif isinstance(target, dict) and "choices" in target and target["choices"]:
+        first = target["choices"][0]
+        target = first.get("message", first) if isinstance(first, dict) else getattr(first, "message", first)
+    elif hasattr(target, "choices") and getattr(target, "choices"):
+        first = target.choices[0]
+        target = getattr(first, "message", first)
+    elif hasattr(target, "message") and getattr(target, "message") is not None:
+        msg_attr = getattr(target, "message")
+        target = msg_attr() if callable(msg_attr) else msg_attr
+    elif isinstance(target, dict) and "message" in target and isinstance(target["message"], dict):
+        target = target["message"]
+
+    if isinstance(target, dict):
+        raw_content = target.get("content", target.get("text"))
+        raw_calls = target.get("tool_calls")
+        thinking_blocks = target.get("thinking_blocks")
+        reasoning_content = target.get("reasoning_content")
+        extra_content = target.get("extra_content")
+    else:
+        raw_content = getattr(target, "content", None)
+        if raw_content is None:
+            raw_content = getattr(target, "text", None)
+        raw_calls = getattr(target, "tool_calls", None)
+        thinking_blocks = getattr(target, "thinking_blocks", None)
+        reasoning_content = getattr(target, "reasoning_content", None)
+        extra_content = getattr(target, "extra_content", None)
+
+    visible_text = _extract_visible_text(raw_content)
+    norm_calls = _normalize_tool_calls(raw_calls)
+
+    history_calls = [
+        {k: v for k, v in tc.items() if k != "_parsed_args"}
+        for tc in norm_calls
+    ]
+
+    assistant_msg: dict[str, Any] = {
+        "role": "assistant",
+        "content": raw_content if raw_content is not None else ("" if not history_calls else None),
+    }
+    if history_calls:
+        assistant_msg["tool_calls"] = history_calls
+    if thinking_blocks is not None:
+        assistant_msg["thinking_blocks"] = thinking_blocks
+    if reasoning_content is not None:
+        assistant_msg["reasoning_content"] = reasoning_content
+    if extra_content is not None:
+        assistant_msg["extra_content"] = extra_content
+
+    return assistant_msg, visible_text, norm_calls
+
+
+def _coerce_audit_report(audit_report: AuditReport | dict[str, Any] | None) -> AuditReport | None:
+    if audit_report is None:
+        return None
+    if isinstance(audit_report, AuditReport):
+        return audit_report
+    if isinstance(audit_report, dict):
+        return AuditReport.from_dict(audit_report)
+    return None
+
+
+def parse_challenger_verdict(
+    response_text: str | None,
+    audit_report: AuditReport | dict[str, Any] | None = None,
+) -> ChallengerVerdict:
+    """Parse Challenger response with strict anti-false-PASS guarantees.
+
+    CRITICAL INVARIANT:
+    - Empty, None, or unparsed responses NEVER return ``passed=True`` (returns
+      ``passed=False, skipped=True`` unless concrete issues/audit errors exist).
+    - ``VERDICT: PASS`` still returns ``passed=False`` if ``AuditReport.critical_errors``
+      is non-empty.
+    """
+    report = _coerce_audit_report(audit_report)
+    audit_crit = list(report.critical_errors) if report is not None else []
+
+    if response_text is None or not response_text.strip():
+        return ChallengerVerdict(
+            passed=False,
+            skipped=True,
+            issues=audit_crit,
+            summary="Challenger returned an empty response; refusing to treat empty output as PASS.",
+        )
+
+    text = response_text.strip()
+    verdict_matches = list(_VERDICT_RE.finditer(text))
+    issue_matches = [
+        m.group(1).strip()
+        for m in _ISSUE_LINE_RE.finditer(text)
+        if m.group(1).strip() and m.group(1).strip().lower() not in {"none", "none.", "n/a"}
+    ]
+    summary_matches = [m.group(1).strip() for m in _SUMMARY_LINE_RE.finditer(text) if m.group(1).strip()]
+    extracted_summary = summary_matches[-1] if summary_matches else text.splitlines()[0][:300]
+
+    if not verdict_matches:
+        if issue_matches or audit_crit:
+            combined = list(dict.fromkeys([*audit_crit, *issue_matches]))
+            return ChallengerVerdict(
+                passed=False,
+                skipped=False,
+                issues=combined,
+                summary=f"Challenger reported issues without explicit PASS marker: {extracted_summary}",
+            )
+        return ChallengerVerdict(
+            passed=False,
+            skipped=True,
+            issues=[],
+            summary="Challenger response lacked an explicit VERDICT marker; refusing to treat as PASS.",
+        )
+
+    final_token = verdict_matches[-1].group(1).upper()
+
+    if final_token in ("FIX_REQUIRED", "FAIL"):
+        combined_issues = list(dict.fromkeys([*audit_crit, *issue_matches]))
+        if not combined_issues:
+            # Extract bullet lines following the final VERDICT line as fallback
+            tail = text[verdict_matches[-1].end() :]
+            bullets = [
+                re.sub(r"^\s*(?:[-*•]|\d+[.)])\s*", "", ln).strip()
+                for ln in tail.splitlines()
+                if re.match(r"^\s*(?:[-*•]|\d+[.)])\s+\S+", ln)
+                and not _SUMMARY_LINE_RE.match(ln)
+            ]
+            combined_issues = [b for b in bullets if b] or [extracted_summary]
+        return ChallengerVerdict(
+            passed=False,
+            skipped=False,
+            issues=combined_issues,
+            summary=extracted_summary,
+        )
+
+    # final_token == "PASS"
+    if audit_crit:
+        return ChallengerVerdict(
+            passed=False,
+            skipped=False,
+            issues=audit_crit,
+            summary=(
+                "Challenger emitted VERDICT: PASS, but deterministic AuditReport still has "
+                f"{len(audit_crit)} unresolved critical error(s)."
+            ),
+        )
+
+    if issue_matches:
+        return ChallengerVerdict(
+            passed=False,
+            skipped=False,
+            issues=issue_matches,
+            summary="Challenger emitted VERDICT: PASS alongside explicit ISSUE items; treating as FIX_REQUIRED.",
+        )
+
+    return ChallengerVerdict(
+        passed=True,
+        skipped=False,
+        issues=[],
+        summary=extracted_summary,
+    )
+
+
+def _build_challenger_initial_prompt(
+    instruction: str,
+    candidate_summary: str,
+    audit_report: AuditReport | None,
+    workdir: str,
+    mcp_directory_summary: str = "",
+) -> str:
+    sections: list[str] = [
+        "<audit_context>\n"
+        f"working_directory: {workdir}\n"
+        "scratch_directory: /tmp/_vanguard\n"
+        "tracking_files_to_check:\n"
+        "  - /tmp/_vanguard/requirements_register.json\n"
+        "  - /tmp/_vanguard/corpus_triage.json\n"
+        "</audit_context>"
+    ]
+
+    if mcp_directory_summary.strip():
+        sections.append(
+            "<mcp_world_directory>\n"
+            f"{mcp_directory_summary.strip()}\n"
+            "</mcp_world_directory>"
+        )
+
+    if audit_report is not None:
+        sections.append(
+            "<deterministic_audit_report>\n"
+            f"{audit_report.format_for_prompt()}\n"
+            "</deterministic_audit_report>"
+        )
+
+    sections.append(
+        "<original_task_instruction>\n"
+        f"{(instruction or '').strip()}\n"
+        "</original_task_instruction>"
+    )
+
+    sections.append(
+        "<primary_agent_candidate_summary>\n"
+        f"{(candidate_summary or '').strip() or '(empty candidate summary)'}\n"
+        "</primary_agent_candidate_summary>"
+    )
+
+    sections.append(
+        "Execute the 6-Pillar Interrogation Protocol now using your verification tools "
+        "(read `/tmp/_vanguard/requirements_register.json`, perform targeted independent "
+        "Python recomputation of core engineering quantities & unit conversions, verify "
+        "governing clauses vs superseded revisions, check World MCP read-back if applicable, "
+        "inspect `/tmp/_vanguard/renders/*.png` if present, and confirm single unambiguous "
+        "conclusion), then conclude with `VERDICT: PASS` or `VERDICT: FIX_REQUIRED`."
+    )
+    return "\n\n".join(sections)
+
+
+def _format_tool_output_for_message(raw_out: Any) -> str | list[dict[str, Any]]:
+    if isinstance(raw_out, str):
+        return raw_out
+    if isinstance(raw_out, list):
+        # Preserve multimodal content block lists (e.g. PNG image + text from read_file / mcp_call)
+        return raw_out
+    if isinstance(raw_out, dict):
+        if "content" in raw_out and isinstance(raw_out["content"], list):
+            return raw_out["content"]
+        return json.dumps(raw_out, ensure_ascii=False)
+    return str(raw_out)
+
+
+class VeriHarnessChallenger:
+    """Fresh-Context Consensus Challenger & Targeted Recompute Verifier."""
+
+    def __init__(
+        self,
+        complete_fn: Callable[..., Any] | None = None,
+        tool_runner_fn: Callable[[str, dict[str, Any]], Any] | None = None,
+        *,
+        min_time_left_sec: float = 420.0,
+        max_turns: int = 4,
+        include_mcp_tools: bool = True,
+    ) -> None:
+        self.complete_fn = complete_fn
+        self.tool_runner_fn = tool_runner_fn
+        self.min_time_left_sec = float(min_time_left_sec)
+        self.max_turns = max(1, int(max_turns))
+        self.include_mcp_tools = bool(include_mcp_tools)
+
+    def get_tools(self, has_mcp: bool | None = None) -> list[dict[str, Any]]:
+        use_mcp = self.include_mcp_tools if has_mcp is None else bool(has_mcp)
+        if use_mcp:
+            return list(CHALLENGER_VERIFICATION_TOOLS)
+        return [
+            t
+            for t in CHALLENGER_VERIFICATION_TOOLS
+            if t["function"]["name"] not in ("mcp_call", "mcp_search")
+        ]
+
+    async def _invoke_complete(
+        self,
+        complete_fn: Callable[..., Any],
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        tool_choice: str | None,
+        deadline_sec: float | None,
+    ) -> Any:
+        # Pass a shallow list copy so callers/mocks inspecting captured turn snapshots see immutable turns,
+        # and ALWAYS set enable_cache=False to keep Challenger ephemeral and isolated.
+        msg_snapshot = list(messages)
+        try:
+            sig = inspect.signature(complete_fn)
+            params = list(sig.parameters.values())
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
+            has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
+            if has_varkw:
+                res = complete_fn(
+                    messages=msg_snapshot,
+                    tools=tools,
+                    tool_choice=tool_choice,
+                    enable_cache=False,
+                    deadline_sec=deadline_sec,
+                )
+            elif has_varargs or len(params) == 5:
+                res = complete_fn(msg_snapshot, tools, tool_choice, False, deadline_sec)
+            else:
+                kwargs: dict[str, Any] = {}
+                for p in params:
+                    if p.name == "messages":
+                        kwargs["messages"] = msg_snapshot
+                    elif p.name == "tools":
+                        kwargs["tools"] = tools
+                    elif p.name == "tool_choice":
+                        kwargs["tool_choice"] = tool_choice
+                    elif p.name == "enable_cache":
+                        kwargs["enable_cache"] = False
+                    elif p.name == "deadline_sec":
+                        kwargs["deadline_sec"] = deadline_sec
+                res = complete_fn(**kwargs)
+        except (TypeError, ValueError):
+            res = complete_fn(msg_snapshot, tools, tool_choice, False, deadline_sec)
+
+        if inspect.isawaitable(res):
+            res = await res
+        return res
+
+    async def _execute_verification_tool(
+        self,
+        tool_runner_fn: Callable[[str, dict[str, Any]], Any] | None,
+        name: str,
+        args: dict[str, Any],
+    ) -> str | list[dict[str, Any]]:
+        if name not in _ALLOWED_TOOL_NAMES:
+            return f"ERROR: Tool {name!r} is prohibited in VeriHarnessChallenger. Allowed: {sorted(_ALLOWED_TOOL_NAMES)}"
+
+        if name == "bash_readonly_check":
+            cmd = str(args.get("command", ""))
+            if _FORBIDDEN_APPS_DATA_RE.search(cmd):
+                return (
+                    "ERROR: Direct bash access to `/app/tools/.apps_data` is strictly forbidden. "
+                    "Use `mcp_search` and read-only `mcp_call` to inspect World MCP state."
+                )
+
+        if tool_runner_fn is None:
+            return f"ERROR: No tool_runner_fn configured to execute {name!r}."
+
+        try:
+            res = tool_runner_fn(name, args)
+            if inspect.isawaitable(res):
+                res = await res
+            return _format_tool_output_for_message(res)
+        except (TimeoutError, asyncio.TimeoutError) as exc:
+            return f"ERROR: Verification tool {name!r} timed out: {exc}"
+        except Exception as exc:
+            return f"ERROR: Verification tool {name!r} failed: {exc}"
+
+    async def verify(
+        self,
+        instruction: str,
+        candidate_summary: str,
+        audit_report: AuditReport | dict[str, Any] | None = None,
+        *,
+        workdir: str = "/workspace",
+        time_left_sec: float | None = None,
+        deadline_sec: float | None = None,
+        mcp_directory_summary: str = "",
+        has_mcp: bool | None = None,
+        complete_fn: Callable[..., Any] | None = None,
+        tool_runner_fn: Callable[[str, dict[str, Any]], Any] | None = None,
+    ) -> ChallengerVerdict:
+        """Run a completely fresh-context verification & targeted recomputation pass."""
+        active_complete = complete_fn or self.complete_fn
+        active_runner = tool_runner_fn or self.tool_runner_fn
+        report = _coerce_audit_report(audit_report)
+        audit_crit = list(report.critical_errors) if report is not None else []
+
+        now = time.monotonic()
+        if time_left_sec is not None:
+            remaining = float(time_left_sec)
+            effective_deadline = deadline_sec if deadline_sec is not None else (now + remaining)
+        elif deadline_sec is not None:
+            remaining = float(deadline_sec) - now
+            effective_deadline = float(deadline_sec)
+        else:
+            remaining = float("inf")
+            effective_deadline = None
+
+        if remaining < self.min_time_left_sec:
+            return ChallengerVerdict(
+                passed=False,
+                skipped=True,
+                issues=audit_crit,
+                summary=(
+                    f"Challenger skipped gracefully: remaining budget {remaining:.1f}s "
+                    f"< min_time_left_sec {self.min_time_left_sec:.1f}s."
+                ),
+            )
+
+        if active_complete is None:
+            return ChallengerVerdict(
+                passed=False,
+                skipped=True,
+                issues=audit_crit,
+                summary="Challenger skipped: no complete_fn provided.",
+            )
+
+        # Completely fresh isolated conversation history (never inherits worker history!)
+        fresh_messages: list[dict[str, Any]] = [
+            {"role": "system", "content": CHALLENGER_SYSTEM_PROMPT},
+            {
+                "role": "user",
+                "content": _build_challenger_initial_prompt(
+                    instruction=instruction,
+                    candidate_summary=candidate_summary,
+                    audit_report=report,
+                    workdir=workdir,
+                    mcp_directory_summary=mcp_directory_summary,
+                ),
+            },
+        ]
+
+        tools_schema = self.get_tools(has_mcp=has_mcp)
+
+        for turn in range(self.max_turns + 1):
+            if effective_deadline is not None and time.monotonic() >= effective_deadline:
+                return ChallengerVerdict(
+                    passed=False,
+                    skipped=True,
+                    issues=audit_crit,
+                    summary="Challenger deadline reached during verification; refusing to treat timeout as PASS.",
+                )
+
+            is_final_synthesis_turn = turn == self.max_turns
+            if is_final_synthesis_turn:
+                fresh_messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Verification tool turn limit reached. Based strictly on the evidence "
+                            "and recomputations gathered above, emit your final structured verdict "
+                            "(`VERDICT: PASS` or `VERDICT: FIX_REQUIRED` with `ISSUE:` lines) now."
+                        ),
+                    }
+                )
+                turn_tools = None
+                turn_tool_choice = None
+            else:
+                turn_tools = tools_schema
+                turn_tool_choice = "auto"
+
+            try:
+                raw_resp = await self._invoke_complete(
+                    complete_fn=active_complete,
+                    messages=fresh_messages,
+                    tools=turn_tools,
+                    tool_choice=turn_tool_choice,
+                    deadline_sec=effective_deadline,
+                )
+            except (TimeoutError, asyncio.TimeoutError) as exc:
+                return ChallengerVerdict(
+                    passed=False,
+                    skipped=True,
+                    issues=audit_crit,
+                    summary=f"Challenger model call timed out ({exc}); refusing to treat timeout as PASS.",
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                return ChallengerVerdict(
+                    passed=False,
+                    skipped=True,
+                    issues=audit_crit,
+                    summary=f"Challenger model call failed ({exc}); refusing to treat error as PASS.",
+                )
+
+            normalized = _normalize_completion_response(raw_resp)
+            if normalized is None:
+                return ChallengerVerdict(
+                    passed=False,
+                    skipped=True,
+                    issues=audit_crit,
+                    summary="Challenger received None response; refusing to treat empty output as PASS.",
+                )
+
+            assistant_msg, visible_text, tool_calls = normalized
+
+            if tool_calls and not is_final_synthesis_turn:
+                fresh_messages.append(assistant_msg)
+                for tc in tool_calls:
+                    tool_name = tc["function"]["name"]
+                    tool_args = tc.get("_parsed_args", {})
+                    tool_out = await self._execute_verification_tool(
+                        active_runner, tool_name, tool_args
+                    )
+                    fresh_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": tool_out,
+                        }
+                    )
+                continue
+
+            return parse_challenger_verdict(visible_text, report)
+
+        return ChallengerVerdict(
+            passed=False,
+            skipped=True,
+            issues=audit_crit,
+            summary="Challenger exhausted turns without emitting a verdict; refusing to treat as PASS.",
+        )
+
+    # Alias for callers expecting `.run(...)`
+    run = verify
