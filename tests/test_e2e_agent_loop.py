@@ -1021,22 +1021,26 @@ async def test_baseline_snapshot_and_emergency_packaging_writes_deliverables(
                 cache_read_tokens=40_000,
             )
         if turn_idx == 2:
-            # Deliverable-first checkpoint nudge MUST have fired because 0 deliverables exist!
+            # Hard deliverable gate MUST have activated at >42% cost with 0 deliverables!
             last_user = str(msgs[-1]["content"])
-            assert "DELIVERABLE-FIRST GUARDRAIL" in last_user
-            # Cross $0.20 cost cap ($0.30 total) still without writing /workspace/output/!
+            assert "HARD DELIVERABLE GATE NOW ACTIVE" in last_user
+            # Verify `read_file` is physically blocked while 0 deliverables exist, AND cross $0.20 cap!
             return _make_stream_turn(
                 calls=[
+                    ("read_file", {"path": "input_schedule.csv"}),
                     (
                         "write_file",
                         {"path": "/tmp/_vanguard/draft2.py", "content": "y = 84\n"},
-                    )
+                    ),
                 ],
                 input_tokens=40_000,
                 output_tokens=20_000,
                 cache_read_tokens=40_000,
             )
         if turn_idx == 3:
+            # Verify `read_file` was blocked by Hard Deliverable Gate on Turn 2!
+            tool_outs = [str(m["content"]) for m in msgs if m.get("role") == "tool"]
+            assert any("HARD DELIVERABLE GATE BLOCKED `read_file`" in o for o in tool_outs)
             # Cost cap hit -> Emergency Packaging Window MUST pass `tools`!
             assert "tools" in kwargs and kwargs["tools"]
             assert "EMERGENCY DELIVERABLE PACKAGING WINDOW" in str(msgs[-1]["content"])
@@ -1117,6 +1121,129 @@ async def test_baseline_snapshot_and_emergency_packaging_writes_deliverables(
         with zipfile.ZipFile(zpath, "r") as zf:
             assert zf.testzip() is None
             assert "wire_schedule.csv" in zf.namelist()
+    finally:
+        stop_event.set()
+        await server_task
+
+
+@pytest.mark.asyncio
+async def test_hard_gate_unlocks_upon_v1_deliverable_and_mcp_breadth_nudge(
+    tmp_path: pathlib.Path,
+):
+    """Verifies exploratory bash block -> v1 creation -> automatic unlock, plus MCP breadth helper."""
+    from vanguard.prompts import build_world_mcp_breadth_nudge
+
+    nudge = build_world_mcp_breadth_nudge(["mail"], ["calendar", "chat", "plane"])
+    assert "`mail`" in nudge and "`chat`" in nudge and "`plane`" in nudge
+
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir(parents=True)
+    (ws_dir / "output").mkdir(parents=True)
+    (ws_dir / "output" / ".keep").write_bytes(b"")  # 0-byte .keep must NOT count as deliverable!
+    (ws_dir / "spec.txt").write_text("Max deflection = L/240\n", encoding="utf-8")
+
+    evaluator = _LocalEvaluatorHarness(tmp_path)
+    turn_idx = 0
+
+    async def gate_llm(kwargs: dict[str, Any], _idx: int) -> _FakeAsyncStream:
+        nonlocal turn_idx
+        turn_idx += 1
+        msgs = kwargs["messages"]
+
+        if turn_idx == 1:
+            # Spend 45% of $0.20 ($0.09) -> triggers Hard Deliverable Gate before Turn 2!
+            return _make_stream_turn(
+                calls=[("write_file", {"path": "/tmp/_vanguard/s1.py", "content": "a=1\n"})],
+                input_tokens=40_000,
+                output_tokens=8_600,
+                cache_read_tokens=40_000,
+            )
+        if turn_idx == 2:
+            assert "HARD DELIVERABLE GATE NOW ACTIVE" in str(msgs[-1]["content"]), f"t2: {msgs[-1]}"
+            # Streak 0 -> 1, then streak 1 -> 2 via blocked read_file!
+            return _make_stream_turn(
+                calls=[
+                    ("read_file", {"path": "spec.txt"}),
+                    ("read_file", {"path": "other.txt"}),
+                ],
+                input_tokens=1_000,
+                output_tokens=100,
+                cache_read_tokens=1_000,
+            )
+        if turn_idx == 3:
+            # Streak >= 2 -> pure exploratory `cat /workspace/spec.txt` MUST be blocked!
+            return _make_stream_turn(
+                calls=[("bash", {"command": "cat /workspace/spec.txt"})],
+                input_tokens=1_000,
+                output_tokens=100,
+                cache_read_tokens=1_000,
+            )
+        if turn_idx == 4:
+            tool_outs = [str(m["content"]) for m in msgs if m.get("role") == "tool"]
+            assert any("HARD DELIVERABLE GATE BLOCKED EXPLORATORY BASH" in o for o in tool_outs), f"t4: {tool_outs[-3:]}"
+            # Now write a non-empty v1 deliverable -> Gate MUST unlock automatically!
+            return _make_stream_turn(
+                calls=[
+                    (
+                        "write_file",
+                        {"path": "/workspace/output/report.md", "content": "# v1 OK"},
+                    )
+                ],
+                input_tokens=1_000,
+                output_tokens=100,
+                cache_read_tokens=1_000,
+            )
+        if turn_idx == 5:
+            tool_outs = [str(m["content"]) for m in msgs if m.get("role") == "tool"]
+            assert any("HARNESS GATE UNLOCKED" in o for o in tool_outs), f"t5: {tool_outs[-3:]}"
+            # Confirm `read_file` works again now that v1 exists on disk!
+            return _make_stream_turn(
+                calls=[("read_file", {"path": "spec.txt"})],
+                input_tokens=1_000,
+                output_tokens=100,
+                cache_read_tokens=1_000,
+            )
+        tool_outs = [str(m["content"]) for m in msgs if m.get("role") == "tool"]
+        assert any("Max deflection = L/240" in o for o in tool_outs), f"t6: {tool_outs[-3:]}"
+        return _make_stream_turn(text="Completed v2 after gate unlock.")
+
+    fake_openai = _ScriptedOpenAIClient(gate_llm)
+
+    async def handler(session):
+        mc = ModelClient(
+            model_name="gemini-4-argon",
+            model_api="google-cloud/gemini-4-argon",
+            session=session,
+            client=fake_openai,
+        )
+        return await solve(
+            session,
+            model_client=mc,
+            max_task_cost_usd=0.20,
+            enable_baseline_snapshot=True,
+            enable_auto_audit=True,
+            verify_max_rounds=0,
+            scratch_root=(tmp_path / "tmp" / "_vanguard").as_posix(),
+        )
+
+    port, stop_event, server_task = await _start_ephemeral_server(handler)
+    try:
+        async with ws_connect(f"ws://127.0.0.1:{port}") as ws:
+            done = await evaluator.drive_session(
+                ws,
+                {
+                    "type": "task",
+                    "protocol": 1,
+                    "session": "gate-unlock-01",
+                    "instruction": "Write /workspace/output/report.md.",
+                    "workdir": "/workspace",
+                    "limits": {"agent_timeout_sec": 1800, "exec_timeout_sec": 60},
+                    "mcp_servers": [],
+                },
+            )
+        assert done["type"] == "done", done
+        assert "Completed v2 after gate unlock" in done["final_message"]
+        assert (ws_dir / "output" / "report.md").read_text(encoding="utf-8") == "# v1 OK"
     finally:
         stop_event.set()
         await server_task

@@ -46,6 +46,7 @@ from .prompts import (
     WRAP_UP_PROMPT,
     build_challenger_feedback_message,
     build_initial_user_message,
+    build_world_mcp_breadth_nudge,
 )
 from .protocol_bridge import (
     Cancelled,
@@ -59,12 +60,18 @@ from .protocol_bridge import (
 DEFAULT_FINISH_MARGIN_SEC = 240.0
 DEFAULT_VERIFY_MAX_ROUNDS = 1
 DEFAULT_CHALLENGER_MIN_SEC = 420.0
-DEFAULT_MAX_TURNS = 64
-DEFAULT_WRAP_UP_TOOL_TURNS = 5
+DEFAULT_MAX_TURNS = 72
+DEFAULT_WRAP_UP_TOOL_TURNS = 10
 DEFAULT_MAX_TASK_COST_USD = 1.50
 SHORT_TASK_AUDIT_THRESHOLD_SEC = 120.0
 
 _FORBIDDEN_APPS_DATA_RE = re.compile(r"/app/tools/\.apps_data\b")
+_DELIVERABLE_WRITE_SIGNAL_RE = re.compile(
+    r"(?:output|submission|deliverables|zipfile|\.save\s*\(|shutil\.(?:copy|move)|"
+    r"os\.replace|generate_|build_|package_|write_deliverable|solution\.py|model\.ifc|"
+    r"_rev[A-Z0-9]|/app/files)",
+    re.IGNORECASE,
+)
 _PARALLEL_SAFE_TOOLS = frozenset({"read_file", "mcp_search", "mcp_find"})
 
 VANGUARD_CONTROL_TOOLS: list[dict[str, Any]] = [
@@ -273,8 +280,14 @@ class VanguardAgent:
 
         self.baseline_snapshot: list[str] | None = None
         self.mutated_workspace: bool = False
-        self.mutated_mcp: bool = False
+        self.has_valid_deliverable: bool = False
+        self.verified_deliverable_paths: list[str] = []
         self._deliverable_checkpoint_fired: bool = False
+        self._hard_deliverable_lock_active: bool = False
+        self._locked_turns_without_deliverable: int = 0
+        self._in_emergency_packaging: bool = False
+        self._mcp_prefixes_touched: set[str] = set()
+        self._mcp_breadth_nudged: bool = False
         self.last_audit_report: AuditReport | None = None
         self._pending_committed_summary: str = ""
 
@@ -475,6 +488,13 @@ class VanguardAgent:
             )
 
         output: str | list[dict[str, Any]]
+        gate_Locked = bool(
+            (self._hard_deliverable_lock_active or self._in_emergency_packaging)
+            and not self.has_valid_deliverable
+            and self.enable_auto_audit
+            and self.baseline_snapshot is not None
+        )
+
         if name == "bash":
             cmd = str(args.get("command") or "")
             if _FORBIDDEN_APPS_DATA_RE.search(cmd):
@@ -482,26 +502,83 @@ class VanguardAgent:
                     "error: direct bash access to `/app/tools/.apps_data` is strictly "
                     "forbidden. Interact with World MCP state exclusively through MCP tools."
                 )
+            elif (
+                gate_Locked
+                and (
+                    self._in_emergency_packaging
+                    or self._locked_turns_without_deliverable >= 2
+                )
+                and not _DELIVERABLE_WRITE_SIGNAL_RE.search(cmd)
+            ):
+                self._locked_turns_without_deliverable += 1
+                output = (
+                    "HARD DELIVERABLE GATE BLOCKED EXPLORATORY BASH COMMAND: "
+                    "Zero non-empty deliverable files exist in the workspace `output/` directory yet! "
+                    "Pure inspection/grep/cat commands are locked until a complete v1 deliverable is written to disk. "
+                    "Write and execute `/tmp/_vanguard/generate_deliverables.py` NOW to generate all required "
+                    "deliverable files (e.g. `output/submission.zip`, `.docx`, `.ifc`, `.py` with size > 0). "
+                    "The instant a non-empty v1 deliverable exists on disk, full unrestricted bash & read_file "
+                    "access unlocks automatically so you can refine & optimize v2/v3 in place!"
+                )
             else:
                 self.mutated_workspace = True
                 output = await self.workspace_tools.execute(
                     "bash", args, finish_margin=self.finish_margin_sec
                 )
+                if gate_Locked and isinstance(output, str):
+                    found_now = await self._refresh_deliverable_status()
+                    if found_now:
+                        sample_p = ", ".join(self.verified_deliverable_paths[:3])
+                        output = (
+                            f"{output}\n\n[HARNESS GATE UNLOCKED: Verified non-empty deliverable(s) on disk "
+                            f"({sample_p})! Full unrestricted tool access restored — now verify 100% hard "
+                            "constraints (G=1), optimize (O'->1), and update deliverables atomically via staging!]"
+                        )
+                    else:
+                        self._locked_turns_without_deliverable += 1
+                        output = (
+                            f"{output}\n\n[HARNESS HARD GATE ACTIVE (streak={self._locked_turns_without_deliverable}): "
+                            "STILL 0 NON-EMPTY DELIVERABLES ON DISK! Fix any script error above and ensure "
+                            "your generator writes non-empty final deliverable file(s) to the target output path "
+                            "on your VERY NEXT TURN!]"
+                        )
         elif name in ("write_file", "edit_file"):
             self.mutated_workspace = True
             output = await self.workspace_tools.execute(
                 name, args, finish_margin=self.finish_margin_sec
             )
+            target_p = str(args.get("path") or "")
+            if (
+                gate_Locked
+                and isinstance(output, str)
+                and not target_p.startswith(self.scratch_root)
+            ):
+                found_now = await self._refresh_deliverable_status()
+                if found_now:
+                    sample_p = ", ".join(self.verified_deliverable_paths[:3])
+                    output = (
+                        f"{output}\n\n[HARNESS GATE UNLOCKED: Verified non-empty deliverable(s) on disk ({sample_p})!]"
+                    )
         elif name == "read_file":
-            raw_out = await self.workspace_tools.execute(
-                "read_file", args, finish_margin=self.finish_margin_sec
-            )
-            output = adapt_multimodal_output(
-                raw_out, supports_vision=self.model_client.profile.supports_vision
-            )
+            if gate_Locked:
+                self._locked_turns_without_deliverable += 1
+                output = (
+                    "HARD DELIVERABLE GATE BLOCKED `read_file`: Zero non-empty deliverable files exist "
+                    "on disk yet! Use data already extracted in `/tmp/_vanguard/` to write a complete, "
+                    "non-empty v1 deliverable to the workspace `output/` directory FIRST; `read_file` "
+                    "unlocks automatically as soon as v1 is on disk!"
+                )
+            else:
+                raw_out = await self.workspace_tools.execute(
+                    "read_file", args, finish_margin=self.finish_margin_sec
+                )
+                output = adapt_multimodal_output(
+                    raw_out, supports_vision=self.model_client.profile.supports_vision
+                )
         elif name == "run_deliverable_audit":
             render_flag = bool(args.get("render_visuals", True))
             report = await self._run_audit_gate(render_visuals=render_flag)
+            self._update_deliverable_flags_from_report(report)
             output = report.format_for_prompt()
         elif name == "commit_final_summary":
             summary = str(args.get("summary") or "").strip()
@@ -516,8 +593,9 @@ class VanguardAgent:
                     "conclude your response now to run final verification."
                 )
         elif self.mcp_supervisor.owns_tool(name):
-            if name != "mcp_search" and name != "mcp_find":
-                self.mutated_mcp = True
+            pref = self.mcp_supervisor.resolve_tool_prefix(name, args)
+            if pref:
+                self._mcp_prefixes_touched.add(pref)
             raw_mcp = await self.mcp_supervisor.execute_tool(name, args)
             output = adapt_multimodal_output(
                 raw_mcp, supports_vision=self.model_client.profile.supports_vision
@@ -612,46 +690,123 @@ class VanguardAgent:
                 )
         raise RuntimeError("unreachable overflow loop")
 
-    async def _maybe_inject_deliverable_checkpoint(
-        self, turn_idx: int, messages: list[dict[str, Any]]
-    ) -> list[dict[str, Any]]:
-        """Fires a one-time mid-budget nudge if zero deliverables exist on disk yet."""
-        if (
-            self._deliverable_checkpoint_fired
-            or not self.enable_auto_audit
-            or self.baseline_snapshot is None
-        ):
-            return messages
+    def _update_deliverable_flags_from_report(self, report: AuditReport) -> bool:
+        """Updates `has_valid_deliverable` from non-empty non-placeholder `AuditReport.files`."""
+        valid_paths: list[str] = []
+        for f in report.files:
+            sz = int(f.get("size_bytes", 0) or 0)
+            p = str(f.get("path") or "")
+            base = p.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+            if sz > 0 and not base.startswith(".") and base not in {"__init__.py"}:
+                valid_paths.append(f"{p} ({sz} B)")
+        if valid_paths:
+            self.has_valid_deliverable = True
+            self.verified_deliverable_paths = valid_paths
+            self._hard_deliverable_lock_active = False
+            self._locked_turns_without_deliverable = 0
+            return True
+        return False
 
-        turn_trigger = turn_idx >= max(8, self.max_turns // 3)
-        cost_trigger = (
-            self.max_task_cost_usd > 0.0
-            and self.session.estimated_cost_usd >= self.max_task_cost_usd * 0.45
-        )
-        if not (turn_trigger or cost_trigger):
-            return messages
-
-        self._deliverable_checkpoint_fired = True
+    async def _refresh_deliverable_status(self) -> bool:
+        """Runs a fast (~0.3s) visual-free container audit to detect non-empty deliverables."""
+        if not self.enable_auto_audit or self.baseline_snapshot is None:
+            return self.has_valid_deliverable
         try:
             quick_report = await self._run_audit_gate(render_visuals=False)
         except Cancelled:
             raise
         except Exception:
+            return self.has_valid_deliverable
+        return self._update_deliverable_flags_from_report(quick_report)
+
+    async def _maybe_inject_deliverable_checkpoint(
+        self, turn_idx: int, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Enforces World MCP breadth nudge, pre-lock checkpoint, and Turn-18 Hard Deliverable Gate."""
+        # 1. One-time World MCP Multi-App Breadth Nudge around Turn 8
+        if (
+            not self._mcp_breadth_nudged
+            and self.mcp_supervisor.has_tools
+            and turn_idx >= 7
+        ):
+            all_prefs = self.mcp_supervisor.distinct_app_prefixes()
+            if len(all_prefs) >= 2 and len(self._mcp_prefixes_touched) < min(3, len(all_prefs)):
+                self._mcp_breadth_nudged = True
+                unseen = [p for p in all_prefs if p not in self._mcp_prefixes_touched]
+                await self.session.log(
+                    f"agent_loop: injecting World MCP multi-app breadth reminder at turn {turn_idx + 1} "
+                    f"(touched={sorted(self._mcp_prefixes_touched)}, unseen={unseen[:8]})"
+                )
+                nudge_txt = build_world_mcp_breadth_nudge(
+                    sorted(self._mcp_prefixes_touched), unseen
+                )
+                messages = merge_adjacent_users(
+                    [*messages, {"role": "user", "content": nudge_txt}]
+                )
+
+        if (
+            not self.enable_auto_audit
+            or self.baseline_snapshot is None
+            or self.has_valid_deliverable
+        ):
             return messages
 
-        has_non_zero_file = any(
-            int(f.get("size_bytes", 0) or 0) > 0 for f in quick_report.files
+        has_mcp_mut = bool(self.mcp_supervisor.mutation_log)
+        soft_turn = max(6, min(12, self.max_turns // 5))
+        hard_turn = (
+            max(14, min(24, self.max_turns // 3 + 6))
+            if self.mcp_supervisor.has_tools
+            else max(10, min(18, self.max_turns // 3))
         )
-        if has_non_zero_file or self.mutated_mcp:
-            return messages
+        soft_cost = (
+            self.max_task_cost_usd > 0.0
+            and self.session.estimated_cost_usd >= self.max_task_cost_usd * 0.28
+        )
+        hard_cost = (
+            self.max_task_cost_usd > 0.0
+            and self.session.estimated_cost_usd
+            >= self.max_task_cost_usd * (0.50 if self.mcp_supervisor.has_tools else 0.42)
+        )
 
-        await self.session.log(
-            f"agent_loop: deliverable-first checkpoint triggered at turn {turn_idx + 1} "
-            f"(cost=${self.session.estimated_cost_usd:.4f}, 0 deliverables on disk)"
-        )
-        return merge_adjacent_users(
-            [*messages, {"role": "user", "content": DELIVERABLE_CHECKPOINT_NUDGE}]
-        )
+        # 2. Activate Hard Exploratory Tool Lock at Turn 18 / 42% budget if still 0 deliverables!
+        if (turn_idx >= hard_turn or hard_cost) and not self._hard_deliverable_lock_active:
+            if await self._refresh_deliverable_status():
+                return messages
+            if not (self.mcp_supervisor.has_tools and has_mcp_mut):
+                self._hard_deliverable_lock_active = True
+                self._deliverable_checkpoint_fired = True
+                await self.session.log(
+                    f"agent_loop: HARD DELIVERABLE GATE activated at turn {turn_idx + 1} "
+                    f"(cost=${self.session.estimated_cost_usd:.4f}, 0 deliverables on disk)"
+                )
+                lock_msg = (
+                    "HARD DELIVERABLE GATE NOW ACTIVE: You have reached the mandatory v1 deliverable "
+                    "deadline with ZERO non-empty deliverable files in `output/`! Exploratory `read_file` "
+                    "and pure inspection `bash` commands are now LOCKED until you write and run "
+                    "`/tmp/_vanguard/generate_deliverables.py` to produce a COMPLETE, NON-EMPTY v1 "
+                    "deliverable package on disk. Build and save v1 NOW; full tools unlock automatically "
+                    "the instant v1 is verified on disk!"
+                )
+                return merge_adjacent_users(
+                    [*messages, {"role": "user", "content": lock_msg}]
+                )
+
+        # 3. Pre-lock Soft Checkpoint Warning at Turn 12 / 28% budget
+        if not self._deliverable_checkpoint_fired and (turn_idx >= soft_turn or soft_cost):
+            self._deliverable_checkpoint_fired = True
+            if await self._refresh_deliverable_status():
+                return messages
+            if has_mcp_mut:
+                return messages
+            await self.session.log(
+                f"agent_loop: deliverable-first checkpoint triggered at turn {turn_idx + 1} "
+                f"(cost=${self.session.estimated_cost_usd:.4f}, 0 deliverables on disk)"
+            )
+            return merge_adjacent_users(
+                [*messages, {"role": "user", "content": DELIVERABLE_CHECKPOINT_NUDGE}]
+            )
+
+        return messages
 
     async def _wrap_up_before_deadline(
         self,
@@ -677,73 +832,127 @@ class VanguardAgent:
             and tools
             and (left is None or left > 20.0)
         ):
-            work_msgs = merge_adjacent_users(
-                [*work_msgs, {"role": "user", "content": EMERGENCY_PACKAGE_PROMPT}]
-            )
-            for _em_turn in range(self.wrap_up_tool_turns):
-                if self.session.cancelled.is_set():
-                    raise Cancelled(self.session.cancel_reason or "cancelled")
-                rem_em = self.session.time_left()
-                if rem_em is not None and rem_em <= 12.0:
-                    break
-                try:
-                    if self.compactor.should_compact(
-                        work_msgs,
-                        tools=tools,
-                        reported_prompt_tokens=self.model_client.last_prompt_tokens,
-                    ):
-                        work_msgs = await self.compactor.compact(
-                            work_msgs, force=True, reserve_sec=10.0
+            await self._refresh_deliverable_status()
+            self._in_emergency_packaging = True
+            try:
+                status_line = (
+                    f"\n[CURRENT DISK STATUS: VALID DELIVERABLE PRESENT ({', '.join(self.verified_deliverable_paths[:3])}) — "
+                    "verify completeness/MCP actions and call `commit_final_summary`!]"
+                    if self.has_valid_deliverable
+                    else "\n[CURRENT DISK STATUS: 0 DELIVERABLES ON DISK — WRITE DELIVERABLES ON TURN 1 NOW!]"
+                )
+                work_msgs = merge_adjacent_users(
+                    [
+                        *work_msgs,
+                        {"role": "user", "content": EMERGENCY_PACKAGE_PROMPT + status_line},
+                    ]
+                )
+                for em_idx in range(self.wrap_up_tool_turns):
+                    if self.session.cancelled.is_set():
+                        raise Cancelled(self.session.cancel_reason or "cancelled")
+                    rem_em = self.session.time_left()
+                    if rem_em is not None and rem_em <= 12.0:
+                        break
+                    try:
+                        if self.compactor.should_compact(
+                            work_msgs,
+                            tools=tools,
+                            reported_prompt_tokens=self.model_client.last_prompt_tokens,
+                        ):
+                            work_msgs = await self.compactor.compact(
+                                work_msgs, force=True, reserve_sec=10.0
+                            )
+                        em_reply, work_msgs = await self._complete_with_overflow_recovery(
+                            work_msgs,
+                            tools=tools,
+                            tool_choice="auto",
+                            enable_cache=True,
+                            reserve_sec=8.0,
                         )
-                    em_reply, work_msgs = await self._complete_with_overflow_recovery(
-                        work_msgs,
-                        tools=tools,
-                        tool_choice="auto",
-                        enable_cache=True,
-                        reserve_sec=8.0,
-                    )
-                except (
-                    OutOfTimeError,
-                    asyncio.TimeoutError,
-                    openai.OpenAIError,
-                ) as exc:
-                    await self.session.log(
-                        f"agent_loop: emergency packaging LLM call ended ({type(exc).__name__})"
-                    )
-                    break
+                    except (
+                        OutOfTimeError,
+                        asyncio.TimeoutError,
+                        openai.OpenAIError,
+                    ) as exc:
+                        await self.session.log(
+                            f"agent_loop: emergency packaging LLM call ended ({type(exc).__name__})"
+                        )
+                        break
 
-                if em_reply.thinking_exhausted:
+                    if em_reply.thinking_exhausted:
+                        work_msgs.append(em_reply.to_message())
+                        work_msgs = merge_adjacent_users(
+                            [*work_msgs, {"role": "user", "content": THINKING_EXHAUSTED_NUDGE}]
+                        )
+                        continue
+
                     work_msgs.append(em_reply.to_message())
-                    work_msgs = merge_adjacent_users(
-                        [*work_msgs, {"role": "user", "content": THINKING_EXHAUSTED_NUDGE}]
-                    )
-                    continue
+                    if em_reply.calls:
+                        if em_reply.visible_text and not self.session.draft_final_message:
+                            self.session.draft_final_message = em_reply.visible_text
+                        only_commit = (
+                            len(em_reply.calls) == 1
+                            and em_reply.calls[0].get("name") == "commit_final_summary"
+                            and em_reply.calls[0].get("parse_error") is None
+                        )
+                        em_tool_msgs, _ = await self._execute_turn_calls(em_reply.calls)
+                        work_msgs.extend(em_tool_msgs)
+                        if only_commit and self._pending_committed_summary:
+                            if self.has_valid_deliverable or self.mcp_supervisor.has_tools:
+                                self.session.draft_final_message = self._pending_committed_summary
+                                return self._pending_committed_summary
+                        rem_turns = self.wrap_up_tool_turns - (em_idx + 1)
+                        if not self.has_valid_deliverable and rem_turns > 0:
+                            work_msgs = merge_adjacent_users(
+                                [
+                                    *work_msgs,
+                                    {
+                                        "role": "user",
+                                        "content": (
+                                            f"[EMERGENCY PACKAGING ALERT: {rem_turns} emergency turn(s) remaining "
+                                            "and STILL 0 non-empty deliverables on disk! Execute/fix your deliverable "
+                                            "writer script immediately!]"
+                                        ),
+                                    },
+                                ]
+                            )
+                        continue
 
-                work_msgs.append(em_reply.to_message())
-                if em_reply.calls:
-                    if em_reply.visible_text and not self.session.draft_final_message:
-                        self.session.draft_final_message = em_reply.visible_text
-                    only_commit = (
-                        len(em_reply.calls) == 1
-                        and em_reply.calls[0].get("name") == "commit_final_summary"
-                        and em_reply.calls[0].get("parse_error") is None
-                    )
-                    em_tool_msgs, _ = await self._execute_turn_calls(em_reply.calls)
-                    work_msgs.extend(em_tool_msgs)
-                    if only_commit and self._pending_committed_summary:
-                        self.session.draft_final_message = self._pending_committed_summary
-                        return self._pending_committed_summary
-                    continue
+                    # Model emitted no tool calls: only allow early exit if deliverable exists (or MCP task)
+                    if not self.has_valid_deliverable and not self.mcp_supervisor.has_tools:
+                        await self._refresh_deliverable_status()
+                    rem_turns = self.wrap_up_tool_turns - (em_idx + 1)
+                    if (
+                        not self.has_valid_deliverable
+                        and not self.mcp_supervisor.has_tools
+                        and rem_turns > 0
+                    ):
+                        work_msgs = merge_adjacent_users(
+                            [
+                                *work_msgs,
+                                {
+                                    "role": "user",
+                                    "content": (
+                                        f"[EMERGENCY PACKAGING BLOCKED PREMATURE STOP: {rem_turns} emergency "
+                                        "turn(s) left and `output/` is STILL EMPTY! Call `bash` or `write_file` "
+                                        "NOW to write the required deliverable files to disk before summarizing!]"
+                                    ),
+                                },
+                            ]
+                        )
+                        continue
 
-                em_text = (em_reply.visible_text or em_reply.text or "").strip()
-                if self._pending_committed_summary and (
-                    not em_text or len(em_text) < len(self._pending_committed_summary)
-                ):
-                    em_text = self._pending_committed_summary
-                if em_text:
-                    self.session.draft_final_message = em_text
-                    return em_text
-                break
+                    em_text = (em_reply.visible_text or em_reply.text or "").strip()
+                    if self._pending_committed_summary and (
+                        not em_text or len(em_text) < len(self._pending_committed_summary)
+                    ):
+                        em_text = self._pending_committed_summary
+                    if em_text:
+                        self.session.draft_final_message = em_text
+                        return em_text
+                    break
+            finally:
+                self._in_emergency_packaging = False
 
         wrap_msgs = merge_adjacent_users(
             [*work_msgs, {"role": "user", "content": WRAP_UP_PROMPT}]
@@ -939,15 +1148,16 @@ class VanguardAgent:
 
             if can_verify and (self.enable_auto_audit or self.mutated_workspace):
                 audit_report = await self._run_audit_gate(render_visuals=True)
+                has_non_empty_deliv = self._update_deliverable_flags_from_report(audit_report)
                 if (
                     not self.mcp_supervisor.has_tools
                     and self.baseline_snapshot is not None
-                    and len(audit_report.files) == 0
+                    and not has_non_empty_deliv
                 ):
                     audit_report.critical_errors.append(
-                        "Zero deliverable files created or modified in the workspace/output "
-                        "directories relative to baseline snapshot. Write all required "
-                        "deliverables (e.g. output/submission.zip or required output files) to disk."
+                        "Zero non-empty deliverable files created or modified in the workspace/output "
+                        "directories relative to baseline snapshot (empty `.keep` placeholders do not count). "
+                        "Write all required deliverables (e.g. output/submission.zip or required output files) to disk."
                     )
                     audit_report.ok = False
                 if not audit_report.ok:

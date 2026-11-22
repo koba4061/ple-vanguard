@@ -631,6 +631,24 @@ class MCPSupervisor:
             },
         ]
 
+    def distinct_app_prefixes(self) -> list[str]:
+        """Returns sorted distinct `<app_prefix>` categories across all connected MCP tools."""
+        return sorted({rec.app_prefix for rec in self.tools.values() if rec.app_prefix})
+
+    def resolve_tool_prefix(
+        self, name: str, args: dict[str, Any] | None = None
+    ) -> str | None:
+        """Resolves the `<app_prefix>` of an invoked MCP tool (`mcp_call` or Direct Mode)."""
+        if name in ("mcp_search", "mcp_find"):
+            return None
+        target = (
+            str((args or {}).get("tool") or "")
+            if name == "mcp_call"
+            else name
+        )
+        rec, _ = self._resolve_tool(target)
+        return rec.app_prefix if rec is not None else None
+
     def directory_summary(self) -> str:
         """Builds a compact ~300-token summary grouped by `<server>` and `<app_prefix>`."""
         if not self.tools:

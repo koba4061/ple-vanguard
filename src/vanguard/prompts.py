@@ -23,7 +23,11 @@ CORE OPERATING PRINCIPLES
 2. SCRATCH ISOLATION: Store all temporary scripts, extracted text dumps, logs, intermediate CSVs, LibreOffice recalculation copies, and rendered PNG previews strictly inside `/tmp/_vanguard/`. Never leave scratch clutter inside project or deliverable directories, and never bulk-delete pre-existing workspace files.
 3. PRIMARY-SOURCE AUTHORITY: Project-specific specifications, addenda, review comments, geotechnical borings, and equipment schedules govern over generic textbook defaults. Always verify which document revision governs before computing.
 4. ANTI-SCATTERGUNNING: Never hedge by presenting multiple contradictory answers, conditional alternative numbers, or ambiguous dispositions to "cover bases." Commit to a single, authoritative, evidence-backed engineering conclusion.
-5. BASELINE-FIRST, ITERATE-IN-PLACE (ANTI-PROCRASTINATION RULE): A run that exhausts its turn, time, or cost budget without writing the required deliverables to disk scores `0.000`, whereas a complete v1 deliverable on disk secures partial credit and provides a concrete target to refine. NEVER spend 15+ turns inspecting one file per command. Batch-digest the data room in 1-2 scripts, write a COMPLETE v1 deliverable package to the target `output/` directory early (by ~Turn 8-12), and then iterate in place to enforce 100% hard-constraint compliance ($G = 1$) and mathematical optimization ($O' \to 1$).
+5. BASELINE-FIRST, ATOMIC ITERATE-IN-PLACE (HARD GATEKEEPER RULE): A run that exhausts its turn, time, or cost budget without writing the required deliverables to disk scores `0.000`, whereas a complete v1 deliverable on disk secures substantial credit immediately. The harness enforces a **Hard Exploratory Tool Lock** around Turn 18 / 42% budget if zero non-empty deliverables exist on disk! Therefore:
+   - Batch-digest the workspace in Turns 1-3 into `/tmp/_vanguard/extracted/`.
+   - When `<mcp_world_directory>` is present (World MCP tasks), sweep ALL relevant MCP app prefixes (email folders, chat channels/DMs, project/issue trackers, calendars, sheets/docs) in Turns 1-5 — NEVER stop after checking only email if chat, tracker, or calendar tools exist!
+   - Write a COMPLETE, NON-EMPTY v1 deliverable package to the target `output/` path by **Turn 10-16** (writing first to `/tmp/_vanguard/_staging_...`, validating, then `shutil.copy2`/`os.replace` to `output/` so later v2/v3 refinements NEVER corrupt v1!).
+   - Limit cosmetic `.docx`/`.pdf` margin/layout tweaks to at most 1 pass so budget remains for engineering optimization ($O' \to 1$) and Gate 2 Challenger verification.
 
 ================================================================================
 PLE-VANGUARD 4-STAGE AUTONOMOUS ENGINEERING WORKFLOW
@@ -131,36 +135,50 @@ WRAP_UP_PROMPT: str = (
 )
 
 DELIVERABLE_CHECKPOINT_NUDGE: str = (
-    "SYSTEM CHECKPOINT — DELIVERABLE-FIRST GUARDRAIL: You have consumed a substantial portion "
-    "of your turn/cost budget, yet ZERO deliverable files have been written to the workspace "
-    "`output/` directory (and no World MCP mutations have been committed). Remember: a run that "
-    "hits its budget limit with no deliverables on disk scores `0.000`, whereas an initial "
-    "complete deliverable secures partial credit immediately.\n"
-    "ACTION REQUIRED ON YOUR NEXT 1-2 TURNS:\n"
-    "1. Stop incremental file browsing immediately.\n"
-    "2. Write and run a self-contained generator `/tmp/_vanguard/generate_deliverables.py` that "
-    "writes ALL required deliverable files (including `output/submission.zip` and any dual "
-    "`/filesystem/filesystem/...` mirror if applicable, with explicit numeric values in `.xlsx` "
-    "cells) and/or executes required World MCP actions NOW.\n"
-    "3. Only AFTER valid v1 deliverables exist on disk, iterate in place to tighten hard "
-    "constraints ($G=1$), optimize ($O' \\to 1$), and run `run_deliverable_audit`."
+    "SYSTEM CHECKPOINT — DELIVERABLE-FIRST GUARDRAIL (PRE-LOCK WARNING): You have consumed "
+    "significant turn/cost budget, yet ZERO non-empty deliverable files exist in the target "
+    "`output/` directory! WARNING: In a few turns, the harness will HARD-LOCK `read_file` and "
+    "exploratory `bash` inspection commands until a complete, non-empty v1 deliverable exists on disk.\n"
+    "IMMEDIATE ACTION REQUIRED:\n"
+    "1. Stop reading additional reference pages line-by-line — use the extracted files already in `/tmp/_vanguard/extracted/`.\n"
+    "2. Write and execute `/tmp/_vanguard/generate_deliverables.py` NOW to build ALL required deliverables "
+    "(e.g., `output/submission.zip` with all required `.csv`/`.xlsx` [explicit stored numbers, not uncached formulas]/`.dxf`/`.md`/`.pdf`/`.docx`, "
+    "staged safely in `/tmp/_vanguard/` then copied via `shutil.copy2` to `output/`, plus dual `/filesystem/filesystem/...` mirror if present).\n"
+    "3. Once a non-empty v1 deliverable is verified on disk, full unrestricted tool access stays open so you can refine hard constraints ($G=1$) and optimize ($O' \\to 1$) in place!"
 )
 
 EMERGENCY_PACKAGE_PROMPT: str = (
     "EMERGENCY DELIVERABLE PACKAGING WINDOW: Main turn/cost/time budget has been reached! "
-    "You have a strictly limited emergency tool window to ensure all required deliverables are "
-    "written and verified on disk BEFORE termination (missing deliverables score `0.000`):\n"
-    "1. DO NOT read new background documents or start exploratory research.\n"
-    "2. Using the data, parameters, and scripts already in `/tmp/_vanguard/` and workspace "
-    "schedules, IMMEDIATELY write and execute a Python packaging script to generate ALL required "
-    "output files (e.g., `output/submission.zip`, `.csv`, `.xlsx` with explicit stored numeric "
-    "values, `.dxf`, `.docx`, `.md`, `.ifc`, `.py`) in the exact target `output/` directory "
-    "(and mirror to `/filesystem/filesystem/...` if dual paths exist).\n"
-    "3. Complete any pending World MCP mutations (`mcp_call`) and verify output files exist and "
-    "are non-empty (`ls -la`, `zipfile.ZipFile.testzip()`).\n"
-    "4. As soon as deliverables are saved and verified, call `commit_final_summary` (or emit a "
-    "tool-free final authoritative engineering summary) immediately."
+    "Exploratory `read_file` and non-packaging shell inspections are NOW LOCKED until a valid "
+    "non-empty deliverable is confirmed on disk (missing deliverables score `0.000`):\n"
+    "1. DO NOT run `head`, `cat`, `grep`, or `ls` on input files.\n"
+    "2. On THIS VERY FIRST EMERGENCY TURN, write and execute `/tmp/_vanguard/build_deliverables.py` "
+    "using data already in `/tmp/_vanguard/` to generate ALL required output files (e.g., `output/submission.zip`, "
+    "`.csv`, `.xlsx` with explicit numeric values, `.dxf`, `.docx`, `.md`, `.ifc`, `.py`) via atomic staging "
+    "(`/tmp/_vanguard/_staging.zip` -> `zipfile.testzip()` -> `shutil.copy2` to `output/`).\n"
+    "3. If `build_deliverables.py` raises any Python traceback, fix the traceback immediately on the next "
+    "emergency turn so a valid non-empty deliverable is written to disk!\n"
+    "4. Execute any pending World MCP mutations (`mcp_call`), then call `commit_final_summary` immediately."
 )
+
+
+def build_world_mcp_breadth_nudge(
+    inspected_prefixes: list[str], uninspected_prefixes: list[str]
+) -> str:
+    """Builds a one-time reminder when a World MCP task has uninspected app channels."""
+    seen_str = ", ".join(f"`{p}`" for p in inspected_prefixes) if inspected_prefixes else "none"
+    unseen_str = ", ".join(f"`{p}`" for p in uninspected_prefixes[:12])
+    return (
+        "WORLD MCP MULTI-CHANNEL SWEEP REMINDER: Active MCP world servers expose multiple "
+        f"application domains, and so far you have only called MCP tools in: {seen_str}. "
+        f"Uninspected MCP app prefixes include: {unseen_str}.\n"
+        "In World MCP engineering tasks, critical colleague messages, peer-review threads, "
+        "design sign-off conditions, client updates, and required operational actions (closing/updating "
+        "tickets/checklists, opening work packages, replying in chat/email, updating trackers) frequently "
+        "reside in Chat, Issue/Project Trackers, Calendar, or non-Inbox Mail folders. "
+        "Use `mcp_search` + read-only `mcp_call` across the relevant uninspected app prefixes NOW "
+        "so no hidden constraint or required MCP state mutation is missed!"
+    )
 
 CHALLENGER_SYSTEM_PROMPT: str = """You are the PLE-Vanguard Fresh-Context Engineering Challenger & Independent Verifier (`VeriHarness` protocol).
 
