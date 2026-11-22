@@ -60,12 +60,12 @@ from .protocol_bridge import (
 DEFAULT_FINISH_MARGIN_SEC = 240.0
 DEFAULT_VERIFY_MAX_ROUNDS = 1
 DEFAULT_CHALLENGER_MIN_SEC = 420.0
-DEFAULT_MAX_TURNS = 105
+DEFAULT_MAX_TURNS = 80
 DEFAULT_WRAP_UP_TOOL_TURNS = 10
 DEFAULT_MAX_TASK_COST_USD = 1.50
 SHORT_TASK_AUDIT_THRESHOLD_SEC = 120.0
 MAX_VISUAL_RENDER_READS = 3
-STALE_DELIVERABLE_SYNC_TURNS = 22
+STALE_DELIVERABLE_SYNC_TURNS = 18
 
 _FORBIDDEN_APPS_DATA_RE = re.compile(r"/app/tools/\.apps_data\b")
 _DELIVERABLE_WRITE_SIGNAL_RE = re.compile(
@@ -581,8 +581,13 @@ class VanguardAgent:
                 output = await self.workspace_tools.execute(
                     "bash", args, finish_margin=self.finish_margin_sec
                 )
+                bash_succeeded = isinstance(output, str) and output.startswith("exit_code=0")
                 if gate_Locked and isinstance(output, str):
-                    found_now = await self._refresh_deliverable_status()
+                    found_now = (
+                        await self._refresh_deliverable_status()
+                        if bash_succeeded
+                        else False
+                    )
                     if found_now:
                         sample_p = ", ".join(self.verified_deliverable_paths[:3])
                         output = (
@@ -600,7 +605,8 @@ class VanguardAgent:
                         )
                 elif stale_sync_locked and isinstance(output, str):
                     prev_rev = self._deliverable_revision
-                    await self._refresh_deliverable_status()
+                    if bash_succeeded:
+                        await self._refresh_deliverable_status()
                     if self._deliverable_revision > prev_rev:
                         sample_p = ", ".join(self.verified_deliverable_paths[:3])
                         output = (

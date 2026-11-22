@@ -128,8 +128,10 @@ class ContextOverflowError(openai.OpenAIError):
 
 
 def strip_think_tags(text: str) -> str:
-    """Strips inline `<think>...</think>` blocks from visible assistant text."""
-    return re.sub(r"<think>.*?(?:</think>|$)", "", text or "", flags=re.S).strip()
+    """Strips inline `<think>...</think>` and `<thought>...</thought>` blocks from visible assistant text."""
+    return re.sub(
+        r"<(?:think|thought)>.*?(?:</(?:think|thought)>|$)", "", text or "", flags=re.S
+    ).strip()
 
 
 @dataclass(frozen=True)

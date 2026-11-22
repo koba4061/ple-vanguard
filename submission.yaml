@@ -6,9 +6,9 @@ install: >-
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
   MAX_OUTPUT_TOKENS: "24576"
-  COMPACT_AT_TOKENS: "95000"
+  COMPACT_AT_TOKENS: "68000"
   VERIFY_MAX_ROUNDS: "1"
-  MAX_AGENT_TURNS: "105"
+  MAX_AGENT_TURNS: "80"
   WRAP_UP_TOOL_TURNS: "10"
   MAX_TASK_COST_USD: "1.50"
   FINISH_MARGIN_SEC: "240"

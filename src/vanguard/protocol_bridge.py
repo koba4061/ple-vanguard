@@ -113,8 +113,10 @@ def estimate_call_cost_usd(
 
     if "claude" in ident:
         in_rate, cache_rate, out_rate = 4.00, 0.40, 20.00
+    elif "flash-lite" in ident or "lite" in ident:
+        in_rate, cache_rate, out_rate = 0.10, 0.025, 0.40
     elif "gemini-3.8-flash" in ident or "flash" in ident:
-        in_rate, cache_rate, out_rate = 0.75, 0.075, 3.75
+        in_rate, cache_rate, out_rate = 1.50, 0.15, 7.50
     elif "gemini" in ident:
         # Gemini 4 Argon / 3.1 Pro: >200k context doubles input & output pricing
         tier_mult = 2.0 if in_tok > 200_000 else 1.0
