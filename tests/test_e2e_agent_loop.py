@@ -537,13 +537,26 @@ async def test_full_e2e_two_gate_verification_and_mcp_guard(
                 ]
             )
         if worker_call_count == 2:
-            # Check PNG vision block & .apps_data block arrived in tool outputs, then write a buggy 0-byte deliverable!
+            # Verify `role == "tool"` messages are pure spec-compliant text/cached-text (no image_url in tool!),
+            # while the PNG `image_url` block was cleanly hoisted into a trailing `role == "user"` message!
             tool_contents = [
                 m["content"] for m in msgs if m.get("role") == "tool"
             ]
+            assert all(
+                not (
+                    isinstance(c, list)
+                    and any(isinstance(b, dict) and b.get("type") == "image_url" for b in c)
+                )
+                for c in tool_contents
+            ), "role='tool' must NEVER contain image_url blocks"
+            user_contents = [
+                m["content"] for m in msgs if m.get("role") == "user"
+            ]
             assert any(
-                isinstance(c, list) for c in tool_contents
-            ), "Expected multimodal PNG content list"
+                isinstance(c, list)
+                and any(isinstance(b, dict) and b.get("type") == "image_url" for b in c)
+                for c in user_contents
+            ), "Expected hoisted multimodal PNG image_url in user content"
             assert any("forbidden" in str(c).lower() for c in tool_contents)
             return _make_stream_turn(
                 calls=[
@@ -1293,10 +1306,14 @@ async def test_stale_v1_sync_gate_and_visual_render_cap(tmp_path: pathlib.Path):
                 cache_read_tokens=2_000,
             )
         if turn_idx == 6:
-            # Verify 4th scratch render read (`p4.png`) hit MAX_VISUAL_RENDER_READS=3, while workspace `input_plan.png` succeeded!
-            recent_tools = [m["content"] for m in msgs[-3:] if m.get("role") == "tool"]
-            assert any("VISUAL RENDER INSPECTION CAP REACHED (3/3" in str(c) for c in recent_tools)
-            assert any(isinstance(c, list) for c in recent_tools), "Workspace input PNG must NOT be capped!"
+            # Verify 4th scratch render read (`p4.png`) hit MAX_VISUAL_RENDER_READS=3, while workspace `input_plan.png` succeeded (hoisted into trailing user msg)!
+            recent_contents = [m["content"] for m in msgs[-4:] if m.get("role") in ("tool", "user")]
+            assert any("VISUAL RENDER INSPECTION CAP REACHED (3/3" in str(c) for c in recent_contents)
+            assert any(
+                isinstance(c, list)
+                and any(isinstance(b, dict) and b.get("type") == "image_url" for b in c)
+                for c in recent_contents
+            ), "Workspace input PNG must NOT be capped!"
             # Cross 62% of $0.20 budget ($0.14) while only writing to /tmp/_vanguard/ (unsynced_turns >= 6 at Turn 7!)
             return _make_stream_turn(
                 calls=[("write_file", {"path": "/tmp/_vanguard/solve_v2.py", "content": "opt = 192.4\n"})],

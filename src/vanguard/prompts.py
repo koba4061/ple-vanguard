@@ -196,8 +196,8 @@ MANDATORY 6-PILLAR INTERROGATION PROTOCOL
 1. **Deterministic Audit & Requirements Register Gate**:
    - Inspect all `AuditReport` critical errors, warnings, dual-path alerts, `.xlsx` issues, and CAD/BIM issues.
    - Read `/tmp/_vanguard/requirements_register.json` (if present) and compare against the original task instruction to catch any `"passed": false` item or omitted constraint/deliverable.
-2. **Targeted Independent Python Recomputation**:
-   - Using `bash_readonly_check`, run an independent Python check in `/tmp/_vanguard/` recomputing the primary load-bearing engineering quantities, unit conversions (`1728 in^3/ft^3`, `144 in^2/ft^2`, `12 in/ft`, `kips` vs `lbf`, `psf` vs `psi`), hard-constraint margins ($G = 1$), and checking whether programmatic optimization ($O' -> 1$) was genuinely performed if an economic/sizing/routing objective exists.
+2. **Targeted Independent Python Recomputation (MANDATORY `bash_readonly_check` EXECUTION)**:
+   - DO NOT emit `VERDICT: PASS` based on schema/column counts alone! You MUST execute at least ONE independent Python verification script via `bash_readonly_check` in `/tmp/_vanguard/` that reads BOTH the primary input files (DXF polyline geometry/layers, IFC properties, schedule `.xlsx`/`.csv`, weather/criteria tables) AND the generated deliverable files (inside `output/submission.zip` or `/filesystem/...`), recomputing key load-bearing quantities, unit conversions (`1728 in^3/ft^3`, `144 in^2/ft^2`, `12 in/ft`, `kips` vs `lbf`, `psf` vs `psi`), checking `min_margin >= 0.0` across EVERY row/circuit/zone/pier ($G = 1$), and checking whether programmatic optimization ($O' -> 1$) was genuinely performed. Also check that no extra loose draft files clutter deliverable directories when only `submission.zip` or a single report is requested.
 3. **Governing Code Clauses & Superseded-Revision Check**:
    - Verify cited code clauses and input parameters against primary workspace files and `/tmp/_vanguard/corpus_triage.json` to confirm no superseded revision or distractor sheet polluted the calculations.
 4. **World MCP Action Read-Back**:

@@ -951,6 +951,93 @@ class ModelClient:
         self.token_limit_param: str = "max_completion_tokens"
         self.use_responses_api: bool = self.profile.use_responses_api
         self.include_stream_options: bool = True
+        self.allow_images: bool = bool(self.profile.supports_vision)
+
+    @staticmethod
+    def hoist_tool_images_to_user(
+        messages: list[dict[str, Any]], *, allow_images: bool = True
+    ) -> list[dict[str, Any]]:
+        """Hoists `image_url` parts out of `role='tool'` into a trailing `role='user'` message.
+
+        Strict OpenAI-compatible endpoints (including Google AI Studio `/v1beta/openai`
+        and OpenAI `/v1/chat/completions`) reject `image_url` blocks inside `role='tool'`
+        with HTTP 400 (`Invalid content part type: image_url`). Hoisting images right
+        after each contiguous `tool` batch preserves `[assistant(tool_calls), tool_1..tool_k]`
+        adjacency while keeping multimodal vision 100% spec-compliant.
+        """
+        out: list[dict[str, Any]] = []
+        pending_imgs: list[dict[str, Any]] = []
+
+        def _flush_into_user(next_user_msg: dict[str, Any] | None = None) -> dict[str, Any] | None:
+            nonlocal pending_imgs
+            if not pending_imgs:
+                return next_user_msg
+            imgs = list(pending_imgs)
+            pending_imgs.clear()
+            header = {
+                "type": "text",
+                "text": f"[Visual preview attachment(s) from preceding tool output ({len(imgs)} image(s))]",
+            }
+            if next_user_msg is None:
+                out.append({"role": "user", "content": [header, *imgs]})
+                return None
+            existing_c = next_user_msg.get("content")
+            if isinstance(existing_c, list):
+                merged_c = [header, *imgs, *existing_c]
+            elif isinstance(existing_c, str) and existing_c:
+                merged_c = [header, *imgs, {"type": "text", "text": existing_c}]
+            else:
+                merged_c = [header, *imgs]
+            return {**next_user_msg, "content": merged_c}
+
+        for msg in messages:
+            role = msg.get("role")
+            content = msg.get("content")
+            if role == "tool":
+                if isinstance(content, list):
+                    texts: list[str] = []
+                    imgs_here: list[dict[str, Any]] = []
+                    for part in content:
+                        if isinstance(part, dict):
+                            ptype = part.get("type")
+                            if ptype == "text" and part.get("text"):
+                                texts.append(str(part["text"]))
+                            elif ptype in ("image_url", "image"):
+                                imgs_here.append(part)
+                    if imgs_here:
+                        if allow_images:
+                            pending_imgs.extend(imgs_here)
+                            texts.append(
+                                f"[{len(imgs_here)} visual preview image(s) attached in following user block.]"
+                            )
+                        else:
+                            texts.append(
+                                f"[{len(imgs_here)} image preview(s) omitted because endpoint rejected image_url blocks.]"
+                            )
+                    out.append({**msg, "content": "\n".join(texts) or "(tool output)"})
+                else:
+                    out.append(msg)
+                continue
+
+            if pending_imgs:
+                if role == "user":
+                    msg = _flush_into_user(msg) or msg
+                else:
+                    _flush_into_user(None)
+
+            if not allow_images and role == "user" and isinstance(content, list):
+                kept_texts = [
+                    str(p.get("text"))
+                    for p in content
+                    if isinstance(p, dict) and p.get("type") == "text" and p.get("text")
+                ]
+                out.append({**msg, "content": "\n".join(kept_texts) or "(image omitted)"})
+            else:
+                out.append(msg)
+
+        if pending_imgs:
+            _flush_into_user(None)
+        return out
 
     def _compute_output_limit(self, override: int | None = None) -> int:
         desired = (
@@ -978,8 +1065,11 @@ class ModelClient:
         extra_kwargs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Builds fully sanitized `chat.completions.create` keyword arguments."""
+        safe_msgs = self.hoist_tool_images_to_user(
+            messages, allow_images=self.allow_images
+        )
         use_cache = bool(enable_cache and self.profile.supports_cache_control)
-        prepared_msgs = apply_cache_control(messages, enabled=use_cache)
+        prepared_msgs = apply_cache_control(safe_msgs, enabled=use_cache)
         clean_tools = sanitize_tool_schemas(tools) if tools else None
         self.last_requested_output = self._compute_output_limit(max_output_tokens)
 
@@ -1170,6 +1260,14 @@ class ModelClient:
             r"stream_options|include_usage", error_text, re.I
         ):
             self.include_stream_options = False
+            return True
+
+        if self.allow_images and re.search(
+            r"image_url|multimodal|does not support image|invalid content part type",
+            error_text,
+            re.I,
+        ):
+            self.allow_images = False
             return True
 
         if not UNSUPPORTED_RE.search(error_text):
