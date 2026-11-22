@@ -643,7 +643,7 @@ async def test_full_e2e_two_gate_verification_and_mcp_guard(
             model_client=mc,
             enable_baseline_snapshot=True,
             enable_auto_audit=True,
-            verify_max_rounds=2,
+            verify_max_rounds=1,
             challenger_min_time_sec=60.0,
             scratch_root=scratch_posix,
         )

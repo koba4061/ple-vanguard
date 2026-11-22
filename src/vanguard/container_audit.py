@@ -191,6 +191,70 @@ def _xml_local_name(tag: str) -> str:
     return tag
 
 
+def _col_index_from_coord(coord: str) -> int:
+    col = 0
+    for ch in coord:
+        if "A" <= ch <= "Z":
+            col = col * 26 + (ord(ch) - ord("A") + 1)
+        elif "a" <= ch <= "z":
+            col = col * 26 + (ord(ch) - ord("a") + 1)
+        else:
+            break
+    return max(1, col)
+
+
+def _check_headless_table_rows(
+    display_name: str,
+    sh_name: str,
+    first_two_rows: list[list[Any]],
+) -> str | None:
+    """Detect when a >=4-column tabular worksheet overwrote Row 1 headers with data."""
+    if len(first_two_rows) < 2:
+        return None
+    r1, r2 = first_two_rows[0], first_two_rows[1]
+    width = max(len(r1), len(r2))
+    if width < 4:
+        return None
+    p1 = list(r1) + [None] * (width - len(r1))
+    p2 = list(r2) + [None] * (width - len(r2))
+    non_empty_r1 = [v for v in p1 if v is not None and str(v).strip() != ""]
+    if len(non_empty_r1) < 4:
+        return None
+
+    def _cell_kind(v: Any) -> str:
+        if v is None or isinstance(v, bool):
+            return "empty"
+        if isinstance(v, (int, float)):
+            return "num"
+        s = str(v).strip()
+        return "empty" if not s else "str"
+
+    sig1 = [_cell_kind(v) for v in p1]
+    sig2 = [_cell_kind(v) for v in p2]
+    nums_r1 = [
+        float(v)
+        for v in p1
+        if isinstance(v, (int, float)) and not isinstance(v, bool)
+    ]
+    if len(nums_r1) < 2:
+        return None
+
+    # Allow sequential integer headers (e.g., ['Category', 2026, 2027, 2028] or [1, 2, 3])
+    if all(n.is_integer() for n in nums_r1) and all(
+        int(nums_r1[i + 1]) - int(nums_r1[i]) == 1 for i in range(len(nums_r1) - 1)
+    ):
+        return None
+
+    if sig1 == sig2:
+        preview = [v for v in p1[:6]]
+        return (
+            f"{display_name}!{sh_name}!Row1: missing column header row — Row 1 contains raw "
+            f"numeric data {preview!r} matching Row 2's data signature instead of string "
+            "column headers (preserve template/schema Row 1 headers and start data in Row 2)"
+        )
+    return None
+
+
 def _scan_xlsx_ooxml_stdlib(xlsx_source: str | bytes, display_name: str) -> tuple[list[str], list[str]]:
     """Pure-stdlib OOXML scanner for formula errors and uncached formulas."""
     errors: list[str] = []
@@ -250,65 +314,103 @@ def _scan_xlsx_ooxml_stdlib(xlsx_source: str | bytes, display_name: str) -> tupl
 
             for sh_name, ws_member in sheet_entries:
                 ws_root = _ET.fromstring(zf.read(ws_member))
-                for cell in ws_root.iter():
-                    if _xml_local_name(cell.tag) != "c":
+                parsed_rows_map: dict[int, dict[int, Any]] = {}
+                for row_idx_fallback, row_el in enumerate(ws_root.iter(), start=1):
+                    if _xml_local_name(row_el.tag) != "row":
                         continue
-                    coord = cell.attrib.get("r", "?")
-                    c_type = cell.attrib.get("t", "")
-                    has_f = False
-                    f_text = ""
-                    has_v = False
-                    v_text = ""
-                    inline_texts: list[str] = []
+                    r_attr = row_el.attrib.get("r", "")
+                    r_num = int(r_attr) if r_attr.isdigit() else row_idx_fallback
+                    for cell in row_el:
+                        if _xml_local_name(cell.tag) != "c":
+                            continue
+                        coord = cell.attrib.get("r", "?")
+                        c_type = cell.attrib.get("t", "")
+                        has_f = False
+                        f_text = ""
+                        has_v = False
+                        v_text = ""
+                        inline_texts: list[str] = []
 
-                    for child in cell:
-                        lname = _xml_local_name(child.tag)
-                        if lname == "f":
-                            has_f = True
-                            f_text = child.text or ""
-                        elif lname == "v":
-                            has_v = True
-                            v_text = child.text or ""
-                        elif lname == "is":
-                            for t_node in child.iter():
-                                if _xml_local_name(t_node.tag) == "t" and t_node.text:
-                                    inline_texts.append(t_node.text)
+                        for child in cell:
+                            lname = _xml_local_name(child.tag)
+                            if lname == "f":
+                                has_f = True
+                                f_text = child.text or ""
+                            elif lname == "v":
+                                has_v = True
+                                v_text = child.text or ""
+                            elif lname == "is":
+                                for t_node in child.iter():
+                                    if _xml_local_name(t_node.tag) == "t" and t_node.text:
+                                        inline_texts.append(t_node.text)
 
-                    resolved_val = v_text
-                    if c_type == "s" and v_text.strip().isdigit():
-                        idx = int(v_text.strip())
-                        if 0 <= idx < len(shared_strings):
-                            resolved_val = shared_strings[idx]
-                    elif c_type == "inlineStr":
-                        resolved_val = "".join(inline_texts)
+                        resolved_val: Any = v_text
+                        typed_val: Any = None
+                        if c_type == "s" and v_text.strip().isdigit():
+                            idx = int(v_text.strip())
+                            if 0 <= idx < len(shared_strings):
+                                resolved_val = shared_strings[idx]
+                            typed_val = str(resolved_val)
+                        elif c_type == "inlineStr":
+                            resolved_val = "".join(inline_texts)
+                            typed_val = resolved_val
+                        elif c_type in ("str", "e"):
+                            typed_val = str(resolved_val)
+                        elif c_type == "b":
+                            typed_val = v_text.strip() == "1"
+                        elif has_v and v_text.strip() != "":
+                            try:
+                                fv = float(v_text.strip())
+                                typed_val = int(fv) if fv.is_integer() and "." not in v_text else fv
+                            except ValueError:
+                                typed_val = v_text
 
-                    if f_text:
-                        for tok in _XLSX_ERROR_TOKENS:
-                            if tok in f_text:
-                                errors.append(
-                                    f"{display_name}!{sh_name}!{coord}: formula contains error {tok} ({f_text!r})"
-                                )
-                                break
+                        if len(parsed_rows_map) < 2 or r_num in parsed_rows_map:
+                            col_i = _col_index_from_coord(coord)
+                            parsed_rows_map.setdefault(r_num, {})[col_i] = (
+                                str(typed_val) if has_f and typed_val is None else typed_val
+                            )
 
-                    val_error_hit = False
-                    if resolved_val:
-                        for tok in _XLSX_ERROR_TOKENS:
-                            if resolved_val.strip() == tok or (c_type == "e" and tok in resolved_val):
-                                errors.append(
-                                    f"{display_name}!{sh_name}!{coord}: cell error value {resolved_val!r}"
-                                )
-                                val_error_hit = True
-                                break
-                    if c_type == "e" and not val_error_hit:
-                        errors.append(
-                            f"{display_name}!{sh_name}!{coord}: Excel error cell {resolved_val!r}"
-                        )
+                        if f_text:
+                            for tok in _XLSX_ERROR_TOKENS:
+                                if tok in f_text:
+                                    errors.append(
+                                        f"{display_name}!{sh_name}!{coord}: formula contains error {tok} ({f_text!r})"
+                                    )
+                                    break
 
-                    if has_f and (not has_v or v_text == "") and not inline_texts:
-                        formula_repr = f"={f_text}" if f_text and not f_text.startswith("=") else (f_text or "<shared_formula>")
-                        uncached.append(
-                            f"{display_name}!{sh_name}!{coord}: uncached formula {formula_repr!r} (cached value is None)"
-                        )
+                        val_error_hit = False
+                        if isinstance(resolved_val, str) and resolved_val:
+                            for tok in _XLSX_ERROR_TOKENS:
+                                if resolved_val.strip() == tok or (c_type == "e" and tok in resolved_val):
+                                    errors.append(
+                                        f"{display_name}!{sh_name}!{coord}: cell error value {resolved_val!r}"
+                                    )
+                                    val_error_hit = True
+                                    break
+                        if c_type == "e" and not val_error_hit:
+                            errors.append(
+                                f"{display_name}!{sh_name}!{coord}: Excel error cell {resolved_val!r}"
+                            )
+
+                        if has_f and (not has_v or v_text == "") and not inline_texts:
+                            formula_repr = f"={f_text}" if f_text and not f_text.startswith("=") else (f_text or "<shared_formula>")
+                            uncached.append(
+                                f"{display_name}!{sh_name}!{coord}: uncached formula {formula_repr!r} (cached value is None)"
+                            )
+
+                if len(parsed_rows_map) >= 2:
+                    first_r_nums = sorted(parsed_rows_map.keys())[:2]
+                    max_c = max(
+                        max(parsed_rows_map[rn].keys(), default=0) for rn in first_r_nums
+                    )
+                    two_rows = [
+                        [parsed_rows_map[rn].get(ci) for ci in range(1, max_c + 1)]
+                        for rn in first_r_nums
+                    ]
+                    hdr_err = _check_headless_table_rows(display_name, sh_name, two_rows)
+                    if hdr_err:
+                        errors.append(hdr_err)
     except Exception as exc:
         errors.append(f"{display_name}: corrupt or unreadable .xlsx file ({exc})")
     return errors, uncached
@@ -331,12 +433,15 @@ def _scan_xlsx_openpyxl_or_fallback(path: str, display_name: str) -> tuple[list[
         for sh_name in wb_f.sheetnames:
             ws_f = wb_f[sh_name]
             ws_v = wb_v[sh_name]
+            populated_rows: list[list[Any]] = []
             for row_f in ws_f.iter_rows():
+                row_vals_v: list[Any] = []
                 for cell_f in row_f:
                     coord = cell_f.coordinate
                     cell_v = ws_v[coord]
                     f_val = cell_f.value
                     v_val = cell_v.value
+                    row_vals_v.append(v_val)
 
                     if isinstance(f_val, str):
                         for tok in _XLSX_ERROR_TOKENS:
@@ -366,6 +471,13 @@ def _scan_xlsx_openpyxl_or_fallback(path: str, display_name: str) -> tuple[list[
                         uncached.append(
                             f"{display_name}!{sh_name}!{coord}: uncached formula {f_val!r} (data_only=True is None)"
                         )
+                if len(populated_rows) < 2 and any(
+                    x is not None and str(x).strip() != "" for x in row_vals_v
+                ):
+                    populated_rows.append(row_vals_v)
+            hdr_err = _check_headless_table_rows(display_name, sh_name, populated_rows)
+            if hdr_err:
+                errors.append(hdr_err)
     except Exception as exc:
         errors.append(f"{display_name}: failed to open .xlsx with openpyxl ({exc})")
     finally:
@@ -1277,6 +1389,38 @@ def _run_audit_engine(
         critical_errors.append(
             f"Total deliverable file count exceeds 2000 limit ({total_deliverable_count} > 2000)."
         )
+
+    # Warn when loose staging files coexist alongside submission.zip inside the same output/ folder
+    by_parent_dir: dict[str, list[dict[str, Any]]] = {}
+    for rec in files_meta:
+        parent_norm = _norm_slash(_os.path.dirname(_os.path.abspath(str(rec["path"]))))
+        by_parent_dir.setdefault(parent_norm, []).append(rec)
+    for parent_norm, recs in by_parent_dir.items():
+        sub_zips = [
+            r
+            for r in recs
+            if _os.path.basename(str(r["path"])).lower() == "submission.zip"
+            and r.get("zip_members")
+        ]
+        if sub_zips:
+            zip_basenames = {
+                _posixpath.basename(m.rstrip("/")).lower()
+                for m in (sub_zips[0].get("zip_members") or [])
+                if m.rstrip("/")
+            }
+            dup_loose = [
+                _os.path.basename(str(r["path"]))
+                for r in recs
+                if _os.path.basename(str(r["path"])).lower() != "submission.zip"
+                and int(r.get("size_bytes", 0)) > 0
+                and _os.path.basename(str(r["path"])).lower() in zip_basenames
+            ]
+            if dup_loose:
+                warnings.append(
+                    f"Duplicate loose files in {parent_norm} alongside submission.zip "
+                    f"({', '.join(sorted(dup_loose)[:6])}): stage unzipped files in /tmp/_vanguard/ "
+                    "and remove loose duplicates from output/ if task.md expects only output/submission.zip."
+                )
 
     dual_alerts, dual_crit = _check_dual_paths(paths)
     critical_errors.extend(dual_crit)

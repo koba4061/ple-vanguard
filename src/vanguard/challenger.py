@@ -157,13 +157,16 @@ _SUMMARY_LINE_RE = re.compile(
     r"(?im)^\s*(?:\*\*|#+\s*)?SUMMARY(?:\*\*)?\s*:\s*(.+)$"
 )
 _FORBIDDEN_APPS_DATA_RE = re.compile(r"/app/tools/\.apps_data\b")
+_THINK_TAG_RE = re.compile(
+    r"<(?:think|thought)>.*?(?:</(?:think|thought)>|$)", flags=re.S
+)
 
 
 def _extract_visible_text(content: Any) -> str:
     if content is None:
         return ""
     if isinstance(content, str):
-        return content
+        return _THINK_TAG_RE.sub("", content).strip()
     if isinstance(content, list):
         parts: list[str] = []
         for block in content:
@@ -178,8 +181,8 @@ def _extract_visible_text(content: Any) -> str:
                 btext = getattr(block, "text", None)
                 if btype in ("text", "output_text", "") and isinstance(btext, str):
                     parts.append(btext)
-        return "\n".join(parts)
-    return str(content)
+        return _THINK_TAG_RE.sub("", "\n".join(parts)).strip()
+    return _THINK_TAG_RE.sub("", str(content)).strip()
 
 
 def _sanitize_json_arguments(raw_args: Any) -> tuple[str, dict[str, Any]]:
@@ -488,7 +491,7 @@ class VeriHarnessChallenger:
         tool_runner_fn: Callable[[str, dict[str, Any]], Any] | None = None,
         *,
         min_time_left_sec: float = 420.0,
-        max_turns: int = 4,
+        max_turns: int = 6,
         include_mcp_tools: bool = True,
     ) -> None:
         self.complete_fn = complete_fn
@@ -650,8 +653,10 @@ class VeriHarnessChallenger:
         ]
 
         tools_schema = self.get_tools(has_mcp=has_mcp)
+        synthesis_retried = False
+        force_synthesis_now = False
 
-        for turn in range(self.max_turns + 1):
+        for turn in range(self.max_turns + 2):
             if effective_deadline is not None and time.monotonic() >= effective_deadline:
                 return ChallengerVerdict(
                     passed=False,
@@ -660,15 +665,15 @@ class VeriHarnessChallenger:
                     summary="Challenger deadline reached during verification; refusing to treat timeout as PASS.",
                 )
 
-            is_final_synthesis_turn = turn == self.max_turns
+            is_final_synthesis_turn = force_synthesis_now or (turn >= self.max_turns)
             if is_final_synthesis_turn:
                 fresh_messages.append(
                     {
                         "role": "user",
                         "content": (
-                            "Verification tool turn limit reached. Based strictly on the evidence "
-                            "and recomputations gathered above, emit your final structured verdict "
-                            "(`VERDICT: PASS` or `VERDICT: FIX_REQUIRED` with `ISSUE:` lines) now."
+                            "Keep internal reasoning brief and emit your final structured verdict "
+                            "block NOW based strictly on the evidence and recomputations gathered above: "
+                            "`VERDICT: PASS` or `VERDICT: FIX_REQUIRED` (with `SUMMARY:` and `ISSUE:` lines)."
                         ),
                     }
                 )
@@ -731,7 +736,21 @@ class VeriHarnessChallenger:
                     )
                 continue
 
-            return parse_challenger_verdict(visible_text, report)
+            parsed_verdict = parse_challenger_verdict(visible_text, report)
+            thinking_exhausted = bool(getattr(raw_resp, "thinking_exhausted", False))
+            if (
+                parsed_verdict.skipped
+                and not is_final_synthesis_turn
+                and not synthesis_retried
+                and (turn > 0 or thinking_exhausted)
+            ):
+                synthesis_retried = True
+                force_synthesis_now = True
+                if visible_text.strip():
+                    fresh_messages.append({"role": "assistant", "content": visible_text})
+                continue
+
+            return parsed_verdict
 
         return ChallengerVerdict(
             passed=False,

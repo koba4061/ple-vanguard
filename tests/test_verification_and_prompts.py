@@ -704,3 +704,162 @@ def test_challenger_explicit_verdict_pass() -> None:
     assert verdict.skipped is False
     assert verdict.issues == []
     assert "MILP cost optimum" in verdict.summary
+
+
+def test_audit_detects_headless_xlsx_row1_overwrite_and_allows_year_headers(
+    tmp_path: Path,
+) -> None:
+    """Verifies `v0.9.0` detection of overwritten `.xlsx` Row 1 headers + loose zip sibling warning."""
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+
+    # 1. Headless table (`['Z01', 'D22-36/4-2', 17.8, 417]` in Row 1 matching Row 2) -> MUST fail!
+    def _write_multi_col_xlsx(xlsx_path: Path, rows: list[list[tuple[str, str]]]) -> None:
+        content_types = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            "</Types>"
+        )
+        root_rels = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+            'Target="xl/workbook.xml"/>'
+            "</Relationships>"
+        )
+        workbook_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="DeckZones" sheetId="1" r:id="rId1"/></sheets>'
+            "</workbook>"
+        )
+        wb_rels = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" '
+            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+            'Target="worksheets/sheet1.xml"/>'
+            "</Relationships>"
+        )
+        row_xmls: list[str] = []
+        for r_idx, row in enumerate(rows, start=1):
+            cells_xml = []
+            for c_idx, (c_type, val) in enumerate(row, start=1):
+                col_chr = chr(ord("A") + c_idx - 1)
+                if c_type == "inlineStr":
+                    cells_xml.append(
+                        f'<c r="{col_chr}{r_idx}" t="inlineStr"><is><t>{val}</t></is></c>'
+                    )
+                else:
+                    cells_xml.append(f'<c r="{col_chr}{r_idx}"><v>{val}</v></c>')
+            row_xmls.append(f'<row r="{r_idx}">{"".join(cells_xml)}</row>')
+        sheet_xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            f"<sheetData>{''.join(row_xmls)}</sheetData>"
+            "</worksheet>"
+        )
+        with zipfile.ZipFile(xlsx_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("[Content_Types].xml", content_types)
+            zf.writestr("_rels/.rels", root_rels)
+            zf.writestr("xl/workbook.xml", workbook_xml)
+            zf.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+            zf.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+
+    headless_xlsx = out_dir / "lateral_schedule.xlsx"
+    _write_multi_col_xlsx(
+        headless_xlsx,
+        [
+            [("inlineStr", "Z01"), ("inlineStr", "D22-36/4-2"), ("n", "17.8"), ("n", "417")],
+            [("inlineStr", "Z02"), ("inlineStr", "D22-36/4-4"), ("n", "22.9"), ("n", "527.7")],
+        ],
+    )
+    rep_bad = audit_directory_local([str(out_dir)], render_visuals=False)
+    assert rep_bad.ok is False
+    assert any("missing column header row" in e for e in rep_bad.critical_errors)
+    headless_xlsx.unlink()
+
+    # 2. Sequential year-header cashflow table (`['Category', 2026, 2027, 2028]`) -> MUST pass!
+    year_xlsx = out_dir / "lcc_cashflow.xlsx"
+    _write_multi_col_xlsx(
+        year_xlsx,
+        [
+            [("inlineStr", "Category"), ("n", "2026"), ("n", "2027"), ("n", "2028")],
+            [("inlineStr", "Energy"), ("n", "14520.5"), ("n", "14956.1"), ("n", "15404.8")],
+        ],
+    )
+    with zipfile.ZipFile(out_dir / "submission.zip", "w") as zf:
+        zf.writestr("lcc_cashflow.xlsx", year_xlsx.read_bytes())
+
+    rep_good = audit_directory_local([str(out_dir)], render_visuals=False)
+    assert rep_good.ok is True
+    assert any("Duplicate loose files" in w for w in rep_good.warnings)
+
+
+def test_challenger_synthesis_recovery_after_tool_turn_empty_reply() -> None:
+    """Verifies `v0.9.0` Challenger recovers via `tools=None` synthesis when post-tool reply is empty."""
+    calls_seen: list[dict[str, Any]] = []
+
+    async def flaky_post_tool_complete(
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        tool_choice: str | None,
+        enable_cache: bool,
+        deadline_sec: float | None,
+    ) -> dict[str, Any]:
+        calls_seen.append({"tools": tools, "n_msgs": len(messages)})
+        if len(calls_seen) == 1:
+            return {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "c1",
+                        "type": "function",
+                        "function": {
+                            "name": "bash_readonly_check",
+                            "arguments": '{"command": "echo ok"}',
+                        },
+                    }
+                ],
+            }
+        if len(calls_seen) == 2:
+            # Simulates thinking_exhausted / empty text right after tool call!
+            return {"role": "assistant", "content": "<thought>checking...</thought>   "}
+        # 3rd call MUST be forced `tools=None` synthesis and recovers clean verdict!
+        assert tools is None
+        return {
+            "role": "assistant",
+            "content": (
+                "<thought>done</thought>\n"
+                "VERDICT: FIX_REQUIRED\n"
+                "SUMMARY: Found 7 conductor sizes > #1 AWG violating <= 5 limit.\n"
+                "ISSUE: wire_schedule.csv uses 7 sizes > #1 AWG; consolidate to <= 5 via MILP."
+            ),
+        }
+
+    challenger = VeriHarnessChallenger(
+        complete_fn=flaky_post_tool_complete,
+        tool_runner_fn=lambda _n, _a: "ok\n",
+        max_turns=6,
+    )
+    verdict = asyncio.run(
+        challenger.verify(
+            instruction="Enforce <= 5 conductor sizes.",
+            candidate_summary="Used 5 sizes.",
+            audit_report=AuditReport(ok=True),
+            time_left_sec=900.0,
+        )
+    )
+    assert len(calls_seen) == 3
+    assert verdict.passed is False
+    assert verdict.skipped is False
+    assert "7 sizes" in verdict.issues[0]

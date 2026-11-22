@@ -58,7 +58,7 @@ from .protocol_bridge import (
 )
 
 DEFAULT_FINISH_MARGIN_SEC = 240.0
-DEFAULT_VERIFY_MAX_ROUNDS = 1
+DEFAULT_VERIFY_MAX_ROUNDS = 2
 DEFAULT_CHALLENGER_MIN_SEC = 420.0
 DEFAULT_MAX_TURNS = 80
 DEFAULT_WRAP_UP_TOOL_TURNS = 10
@@ -276,7 +276,7 @@ class VanguardAgent:
             complete_fn=self._challenger_complete,
             tool_runner_fn=self._challenger_tool_runner,
             min_time_left_sec=self.challenger_min_time_sec,
-            max_turns=4,
+            max_turns=6,
             include_mcp_tools=True,
         )
 
@@ -1269,7 +1269,11 @@ class VanguardAgent:
             },
         ]
 
-        verify_rounds_used = 0
+        gate1_rounds_used = 0
+        challenger_rounds_used = 0
+        max_gate1_rounds = (
+            max(2, self.verify_max_rounds + 1) if self.verify_max_rounds > 0 else 0
+        )
         consecutive_thinking_exhausted = 0
 
         for _turn in range(self.max_turns):
@@ -1382,12 +1386,17 @@ class VanguardAgent:
 
             # Candidate completion reached: run Two-Gate Pre-Completion Verification
             rem_now = self.session.time_left()
-            can_verify = (
-                verify_rounds_used < self.verify_max_rounds
-                and (rem_now is None or rem_now > self.finish_margin_sec + 15.0)
+            time_ok_for_verify = (
+                rem_now is None or rem_now > self.finish_margin_sec + 15.0
+            )
+            can_run_gate1 = (
+                gate1_rounds_used < max_gate1_rounds and time_ok_for_verify
+            )
+            can_run_challenger = (
+                challenger_rounds_used < self.verify_max_rounds and time_ok_for_verify
             )
 
-            if can_verify and (self.enable_auto_audit or self.mutated_workspace):
+            if can_run_gate1 and (self.enable_auto_audit or self.mutated_workspace):
                 audit_report = await self._run_audit_gate(render_visuals=True)
                 has_non_empty_deliv = self._update_deliverable_flags_from_report(audit_report)
                 if (
@@ -1402,15 +1411,15 @@ class VanguardAgent:
                     )
                     audit_report.ok = False
                 if not audit_report.ok:
-                    verify_rounds_used += 1
+                    gate1_rounds_used += 1
                     self._pending_committed_summary = ""
                     await self.session.log(
                         f"agent_loop: Gate 1 AuditReport found {len(audit_report.critical_errors)} critical error(s) "
-                        f"(round {verify_rounds_used}/{self.verify_max_rounds})"
+                        f"(round {gate1_rounds_used}/{max_gate1_rounds})"
                     )
                     repair_msg = (
                         f"DETERMINISTIC DELIVERABLE AUDIT FAILED (Gate 1 — round "
-                        f"{verify_rounds_used}/{self.verify_max_rounds}):\n\n"
+                        f"{gate1_rounds_used}/{max_gate1_rounds}):\n\n"
                         f"{audit_report.format_for_prompt()}\n\n"
                         "Fix EVERY critical error above in the workspace, re-verify your "
                         "deliverables and `/tmp/_vanguard/requirements_register.json`, and "
@@ -1423,7 +1432,7 @@ class VanguardAgent:
             else:
                 audit_report = self.last_audit_report
 
-            if can_verify and (
+            if can_run_challenger and (
                 self.max_task_cost_usd <= 0.0
                 or self.session.estimated_cost_usd < self.max_task_cost_usd * 0.80
             ):
@@ -1437,11 +1446,11 @@ class VanguardAgent:
                     has_mcp=self.mcp_supervisor.has_tools,
                 )
                 if not verdict.passed and not verdict.skipped:
-                    verify_rounds_used += 1
+                    challenger_rounds_used += 1
                     self._pending_committed_summary = ""
                     await self.session.log(
                         f"agent_loop: Gate 2 VeriHarnessChallenger requested fixes "
-                        f"({len(verdict.issues)} issue(s), round {verify_rounds_used}/{self.verify_max_rounds})"
+                        f"({len(verdict.issues)} issue(s), round {challenger_rounds_used}/{self.verify_max_rounds})"
                     )
                     feedback = build_challenger_feedback_message(
                         verdict.issues, verdict.summary
