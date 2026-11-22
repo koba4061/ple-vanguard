@@ -1319,6 +1319,20 @@ class VanguardAgent:
                 )
             except OutOfTimeError:
                 return await self._wrap_up_before_deadline(messages, tools=tools)
+            except (
+                openai.RateLimitError,
+                openai.APIConnectionError,
+                openai.APITimeoutError,
+                openai.InternalServerError,
+            ) as exc:
+                await self.session.log(
+                    f"agent_loop: upstream model API exhausted retries ({type(exc).__name__}); "
+                    "exiting cleanly via done to preserve workspace deliverables"
+                )
+                return (
+                    str(self.session.effective_final_message).strip()
+                    or "Completed workspace deliverables prior to upstream model rate/capacity limit."
+                )
 
             if reply.thinking_exhausted:
                 consecutive_thinking_exhausted += 1

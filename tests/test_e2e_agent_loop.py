@@ -1402,3 +1402,82 @@ async def test_stale_v1_sync_gate_and_visual_render_cap(tmp_path: pathlib.Path):
     finally:
         stop_event.set()
         await server_task
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_exhaustion_preserves_deliverables_without_crash(
+    tmp_path: pathlib.Path,
+):
+    """Verifies `v1.0.0` graceful `done` exit (no NonZeroAgentExitCodeError) when 429 retries exhaust."""
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir(parents=True)
+    evaluator = _LocalEvaluatorHarness(tmp_path)
+    call_no = 0
+
+    async def rate_limited_llm(kwargs: dict[str, Any], _idx: int) -> _FakeAsyncStream:
+        nonlocal call_no
+        call_no += 1
+        if call_no == 1:
+            return _make_stream_turn(
+                text="Initial verified engineering draft: 3/0 AWG Cu.",
+                calls=[
+                    (
+                        "write_file",
+                        {
+                            "path": "/workspace/output/wire_schedule.csv",
+                            "content": "circuit,size\nF-1,3/0 AWG\n",
+                        },
+                    )
+                ],
+            )
+        req = httpx.Request("POST", "http://localhost/v1/chat/completions")
+        resp = httpx.Response(
+            429,
+            request=req,
+            json={"error": {"message": "RESOURCE_EXHAUSTED: rate limit"}},
+        )
+        raise openai.RateLimitError(
+            "RESOURCE_EXHAUSTED: rate limit",
+            response=resp,
+            body={"error": {"message": "RESOURCE_EXHAUSTED: rate limit"}},
+        )
+
+    fake_openai = _ScriptedOpenAIClient(rate_limited_llm)
+
+    async def handler(session):
+        mc = ModelClient(
+            model_name="gemini-4-argon",
+            model_api="google-cloud/gemini-4-argon",
+            session=session,
+            client=fake_openai,
+            retry_waits=(0.01, 0.01),
+        )
+        return await solve(
+            session,
+            model_client=mc,
+            enable_baseline_snapshot=False,
+            enable_auto_audit=False,
+            verify_max_rounds=0,
+        )
+
+    port, stop_event, server_task = await _start_ephemeral_server(handler)
+    try:
+        async with ws_connect(f"ws://127.0.0.1:{port}") as ws:
+            done = await evaluator.drive_session(
+                ws,
+                {
+                    "type": "task",
+                    "protocol": 1,
+                    "session": "ratelimit-graceful-01",
+                    "instruction": "Size feeder F-1.",
+                    "workdir": "/workspace",
+                    "limits": {"agent_timeout_sec": 600, "exec_timeout_sec": 60},
+                    "mcp_servers": [],
+                },
+            )
+        assert done["type"] == "done"
+        assert "3/0 AWG Cu" in done["final_message"]
+        assert (ws_dir / "output" / "wire_schedule.csv").is_file()
+    finally:
+        stop_event.set()
+        await server_task
