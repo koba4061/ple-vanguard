@@ -60,10 +60,12 @@ from .protocol_bridge import (
 DEFAULT_FINISH_MARGIN_SEC = 240.0
 DEFAULT_VERIFY_MAX_ROUNDS = 1
 DEFAULT_CHALLENGER_MIN_SEC = 420.0
-DEFAULT_MAX_TURNS = 72
+DEFAULT_MAX_TURNS = 105
 DEFAULT_WRAP_UP_TOOL_TURNS = 10
 DEFAULT_MAX_TASK_COST_USD = 1.50
 SHORT_TASK_AUDIT_THRESHOLD_SEC = 120.0
+MAX_VISUAL_RENDER_READS = 3
+STALE_DELIVERABLE_SYNC_TURNS = 22
 
 _FORBIDDEN_APPS_DATA_RE = re.compile(r"/app/tools/\.apps_data\b")
 _DELIVERABLE_WRITE_SIGNAL_RE = re.compile(
@@ -282,14 +284,37 @@ class VanguardAgent:
         self.mutated_workspace: bool = False
         self.has_valid_deliverable: bool = False
         self.verified_deliverable_paths: list[str] = []
+        self._current_turn: int = 0
+        self._deliverable_revision: int = 0
+        self._first_deliverable_turn: int | None = None
+        self._last_deliverable_sync_turn: int | None = None
+        self._deliverable_content_sig: tuple[tuple[str, int, str], ...] = ()
+        self._deliverable_max_mtime_ns: int = 0
         self._deliverable_checkpoint_fired: bool = False
         self._hard_deliverable_lock_active: bool = False
         self._locked_turns_without_deliverable: int = 0
+        self._stale_deliverable_lock_active: bool = False
+        self._stale_lock_turns: int = 0
+        self._visual_render_reads: int = 0
         self._in_emergency_packaging: bool = False
         self._mcp_prefixes_touched: set[str] = set()
         self._mcp_breadth_nudged: bool = False
         self.last_audit_report: AuditReport | None = None
         self._pending_committed_summary: str = ""
+
+    def _is_scratch_render_image(self, raw_path: str) -> bool:
+        """Returns True ONLY for self-rendered preview images inside `/tmp` or `scratch_root`."""
+        norm = raw_path.replace("\\", "/").strip()
+        low = norm.lower()
+        if not low.endswith((".png", ".jpg", ".jpeg", ".webp")):
+            return False
+        sroot = self.scratch_root.replace("\\", "/").rstrip("/")
+        return (
+            (bool(sroot) and norm.startswith(sroot + "/"))
+            or norm.startswith("/tmp/")
+            or "/renders/" in low
+            or "/_vanguard/" in low
+        )
 
     def build_tools(self) -> list[dict[str, Any]]:
         """Builds deterministically sorted function tool schemas for cache stability."""
@@ -494,6 +519,12 @@ class VanguardAgent:
             and self.enable_auto_audit
             and self.baseline_snapshot is not None
         )
+        stale_sync_locked = bool(
+            self._stale_deliverable_lock_active
+            and self.has_valid_deliverable
+            and self.enable_auto_audit
+            and self.baseline_snapshot is not None
+        )
 
         if name == "bash":
             cmd = str(args.get("command") or "")
@@ -520,7 +551,32 @@ class VanguardAgent:
                     "The instant a non-empty v1 deliverable exists on disk, full unrestricted bash & read_file "
                     "access unlocks automatically so you can refine & optimize v2/v3 in place!"
                 )
+            elif (
+                stale_sync_locked
+                and (self._in_emergency_packaging or self._stale_lock_turns >= 1)
+                and not _DELIVERABLE_WRITE_SIGNAL_RE.search(cmd)
+                and self._stale_lock_turns < 4
+            ):
+                self._stale_lock_turns += 1
+                last_t = self._last_deliverable_sync_turn or 1
+                output = (
+                    "MANDATORY DELIVERABLE SYNC GATE BLOCKED EXPLORATORY BASH COMMAND: "
+                    f"Your workspace `output/` directory STILL holds stale deliverable revision v{self._deliverable_revision} "
+                    f"from Turn {last_t}, while newer calculations exist in `/tmp/_vanguard/`! "
+                    "Pure inspection/grep/cat commands are locked until you update and execute your deliverable "
+                    "generator (e.g. `/tmp/_vanguard/generate_deliverables.py` -> atomic staging -> `shutil.copy2` "
+                    "to `output/`) so `output/` reflects your latest solved v2/v3 engineering values!"
+                )
             else:
+                if (
+                    stale_sync_locked
+                    and self._stale_lock_turns >= 4
+                    and not _DELIVERABLE_WRITE_SIGNAL_RE.search(cmd)
+                ):
+                    self._stale_deliverable_lock_active = False
+                    self._last_deliverable_sync_turn = self._current_turn
+                    self._stale_lock_turns = 0
+                    stale_sync_locked = False
                 self.mutated_workspace = True
                 output = await self.workspace_tools.execute(
                     "bash", args, finish_margin=self.finish_margin_sec
@@ -542,24 +598,55 @@ class VanguardAgent:
                             "your generator writes non-empty final deliverable file(s) to the target output path "
                             "on your VERY NEXT TURN!]"
                         )
+                elif stale_sync_locked and isinstance(output, str):
+                    prev_rev = self._deliverable_revision
+                    await self._refresh_deliverable_status()
+                    if self._deliverable_revision > prev_rev:
+                        sample_p = ", ".join(self.verified_deliverable_paths[:3])
+                        output = (
+                            f"{output}\n\n[HARNESS SYNC GATE UNLOCKED: Verified updated deliverable "
+                            f"revision v{self._deliverable_revision} on disk ({sample_p})! "
+                            "Full unrestricted tool access restored.]"
+                        )
+                    else:
+                        self._stale_lock_turns += 1
+                        if self._stale_lock_turns >= 5:
+                            self._stale_deliverable_lock_active = False
+                            self._last_deliverable_sync_turn = self._current_turn
+                            self._stale_lock_turns = 0
+                        else:
+                            last_t = self._last_deliverable_sync_turn or 1
+                            output = (
+                                f"{output}\n\n[HARNESS SYNC GATE ACTIVE (attempt={self._stale_lock_turns}/5): "
+                                f"`output/` files were NOT updated on disk yet (still revision v{self._deliverable_revision} "
+                                f"from Turn {last_t})! Fix any script error above and ensure updated v2/v3 "
+                                "deliverables are copied into `output/` on your VERY NEXT TURN!]"
+                            )
         elif name in ("write_file", "edit_file"):
             self.mutated_workspace = True
             output = await self.workspace_tools.execute(
                 name, args, finish_margin=self.finish_margin_sec
             )
             target_p = str(args.get("path") or "")
-            if (
-                gate_Locked
-                and isinstance(output, str)
-                and not target_p.startswith(self.scratch_root)
-            ):
+            is_scratch_write = target_p.startswith(self.scratch_root) or target_p.startswith("/tmp/")
+            if gate_Locked and isinstance(output, str) and not is_scratch_write:
                 found_now = await self._refresh_deliverable_status()
                 if found_now:
                     sample_p = ", ".join(self.verified_deliverable_paths[:3])
                     output = (
                         f"{output}\n\n[HARNESS GATE UNLOCKED: Verified non-empty deliverable(s) on disk ({sample_p})!]"
                     )
+            elif stale_sync_locked and isinstance(output, str) and not is_scratch_write:
+                prev_rev = self._deliverable_revision
+                await self._refresh_deliverable_status()
+                if self._deliverable_revision > prev_rev:
+                    sample_p = ", ".join(self.verified_deliverable_paths[:3])
+                    output = (
+                        f"{output}\n\n[HARNESS SYNC GATE UNLOCKED: Verified updated deliverable "
+                        f"revision v{self._deliverable_revision} on disk ({sample_p})!]"
+                    )
         elif name == "read_file":
+            req_path = str(args.get("path") or "")
             if gate_Locked:
                 self._locked_turns_without_deliverable += 1
                 output = (
@@ -568,7 +655,30 @@ class VanguardAgent:
                     "non-empty v1 deliverable to the workspace `output/` directory FIRST; `read_file` "
                     "unlocks automatically as soon as v1 is on disk!"
                 )
+            elif stale_sync_locked and self._stale_lock_turns < 4:
+                self._stale_lock_turns += 1
+                last_t = self._last_deliverable_sync_turn or 1
+                output = (
+                    "MANDATORY DELIVERABLE SYNC GATE BLOCKED `read_file`: "
+                    f"Your workspace `output/` directory STILL holds stale deliverable revision v{self._deliverable_revision} "
+                    f"from Turn {last_t}! Overwrite `output/` with your latest `/tmp/_vanguard/` calculations FIRST; "
+                    "`read_file` unlocks automatically once `output/` is synced!"
+                )
+            elif self._is_scratch_render_image(req_path) and self._visual_render_reads >= MAX_VISUAL_RENDER_READS:
+                output = (
+                    f"VISUAL RENDER INSPECTION CAP REACHED ({MAX_VISUAL_RENDER_READS}/{MAX_VISUAL_RENDER_READS} "
+                    "preview images already inspected): Stop cosmetic page-count, margin, or footer tweaking! "
+                    "Graders evaluate engineering calculations, hard-constraint compliance, governing citations, "
+                    "and numerical consistency — NOT minor pagination aesthetics. Finalize your engineering "
+                    "deliverables, `/tmp/_vanguard/requirements_register.json`, and World MCP actions now."
+                )
             else:
+                if stale_sync_locked and self._stale_lock_turns >= 4:
+                    self._stale_deliverable_lock_active = False
+                    self._last_deliverable_sync_turn = self._current_turn
+                    self._stale_lock_turns = 0
+                if self._is_scratch_render_image(req_path):
+                    self._visual_render_reads += 1
                 raw_out = await self.workspace_tools.execute(
                     "read_file", args, finish_margin=self.finish_margin_sec
                 )
@@ -691,15 +801,44 @@ class VanguardAgent:
         raise RuntimeError("unreachable overflow loop")
 
     def _update_deliverable_flags_from_report(self, report: AuditReport) -> bool:
-        """Updates `has_valid_deliverable` from non-empty non-placeholder `AuditReport.files`."""
+        """Updates deliverable status and content/mtime revision counters (`v1 -> v2 -> v3`)."""
         valid_paths: list[str] = []
+        sig_items: list[tuple[str, int, str]] = []
+        max_mtime_ns = 0
         for f in report.files:
             sz = int(f.get("size_bytes", 0) or 0)
             p = str(f.get("path") or "")
             base = p.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
             if sz > 0 and not base.startswith(".") and base not in {"__init__.py"}:
                 valid_paths.append(f"{p} ({sz} B)")
+                sha = str(f.get("sha256") or "")
+                mtime_ns = int(f.get("mtime_ns", 0) or 0)
+                sig_items.append((p.replace("\\", "/"), sz, sha))
+                if mtime_ns > max_mtime_ns:
+                    max_mtime_ns = mtime_ns
         if valid_paths:
+            new_sig = tuple(sorted(sig_items))
+            turn_mark = max(1, self._current_turn)
+            if self._deliverable_revision == 0:
+                self._deliverable_revision = 1
+                self._first_deliverable_turn = turn_mark
+                self._last_deliverable_sync_turn = turn_mark
+                self._deliverable_content_sig = new_sig
+                self._deliverable_max_mtime_ns = max_mtime_ns
+                self._stale_deliverable_lock_active = False
+                self._stale_lock_turns = 0
+            elif new_sig != self._deliverable_content_sig or (
+                self._stale_deliverable_lock_active
+                and max_mtime_ns > self._deliverable_max_mtime_ns > 0
+            ):
+                self._deliverable_revision += 1
+                self._last_deliverable_sync_turn = turn_mark
+                self._deliverable_content_sig = new_sig
+                self._deliverable_max_mtime_ns = max(
+                    self._deliverable_max_mtime_ns, max_mtime_ns
+                )
+                self._stale_deliverable_lock_active = False
+                self._stale_lock_turns = 0
             self.has_valid_deliverable = True
             self.verified_deliverable_paths = valid_paths
             self._hard_deliverable_lock_active = False
@@ -722,7 +861,7 @@ class VanguardAgent:
     async def _maybe_inject_deliverable_checkpoint(
         self, turn_idx: int, messages: list[dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        """Enforces World MCP breadth nudge, pre-lock checkpoint, and Turn-18 Hard Deliverable Gate."""
+        """Enforces World MCP breadth nudge, Turn-18 v1 Hard Gate, and Periodic v2/v3 Sync Gate."""
         # 1. One-time World MCP Multi-App Breadth Nudge around Turn 8
         if (
             not self._mcp_breadth_nudged
@@ -744,11 +883,58 @@ class VanguardAgent:
                     [*messages, {"role": "user", "content": nudge_txt}]
                 )
 
-        if (
-            not self.enable_auto_audit
-            or self.baseline_snapshot is None
-            or self.has_valid_deliverable
-        ):
+        if not self.enable_auto_audit or self.baseline_snapshot is None:
+            return messages
+
+        # 2. Periodic v2/v3 Deliverable Sync Gate when `output/` lags behind `/tmp/_vanguard/` solver work!
+        if self.has_valid_deliverable:
+            if self._stale_deliverable_lock_active or not self.verified_deliverable_paths:
+                return messages
+            last_sync = self._last_deliverable_sync_turn or 1
+            unsynced_turns = (turn_idx + 1) - last_sync
+            cost_frac = (
+                self.session.estimated_cost_usd / self.max_task_cost_usd
+                if self.max_task_cost_usd > 0.0
+                else 0.0
+            )
+            should_probe_stale = (
+                unsynced_turns >= STALE_DELIVERABLE_SYNC_TURNS
+                or (
+                    self._deliverable_revision <= 1
+                    and cost_frac >= 0.62
+                    and unsynced_turns >= 6
+                )
+                or (cost_frac >= 0.80 and unsynced_turns >= 10)
+            )
+            if should_probe_stale:
+                prev_rev = self._deliverable_revision
+                await self._refresh_deliverable_status()
+                if self._deliverable_revision > prev_rev:
+                    return messages
+                last_sync = self._last_deliverable_sync_turn or 1
+                unsynced_turns = (turn_idx + 1) - last_sync
+                self._stale_deliverable_lock_active = True
+                self._stale_lock_turns = 0
+                await self.session.log(
+                    f"agent_loop: MANDATORY DELIVERABLE SYNC GATE activated at turn {turn_idx + 1} "
+                    f"(rev=v{self._deliverable_revision}, unsynced_turns={unsynced_turns}, "
+                    f"cost=${self.session.estimated_cost_usd:.4f})"
+                )
+                sync_msg = (
+                    f"MANDATORY DELIVERABLE SYNC GATE NOW ACTIVE: Your workspace `output/` directory "
+                    f"STILL holds untouched revision v{self._deliverable_revision} from Turn {last_sync} "
+                    f"({unsynced_turns} turns ago), even though you have executed new engineering/optimization "
+                    "calculations in `/tmp/_vanguard/`! Graders ONLY score files inside `output/` — "
+                    "un-packaged `/tmp/_vanguard/` results score `0.000`!\n"
+                    "Exploratory `read_file` and pure inspection `bash` commands are now LOCKED until you "
+                    "update and execute your deliverable generator (e.g. `/tmp/_vanguard/generate_deliverables.py`, "
+                    "staging in `/tmp/_vanguard/` then `shutil.copy2` to `output/`) to write your latest solved "
+                    f"v{self._deliverable_revision + 1} engineering results to disk. Sync `output/` NOW; "
+                    "full tools unlock automatically the instant the updated revision is verified on disk!"
+                )
+                return merge_adjacent_users(
+                    [*messages, {"role": "user", "content": sync_msg}]
+                )
             return messages
 
         has_mcp_mut = bool(self.mcp_supervisor.mutation_log)
@@ -768,7 +954,7 @@ class VanguardAgent:
             >= self.max_task_cost_usd * (0.50 if self.mcp_supervisor.has_tools else 0.42)
         )
 
-        # 2. Activate Hard Exploratory Tool Lock at Turn 18 / 42% budget if still 0 deliverables!
+        # 3. Activate Hard Exploratory Tool Lock at Turn 18 / 42% budget if still 0 deliverables!
         if (turn_idx >= hard_turn or hard_cost) and not self._hard_deliverable_lock_active:
             if await self._refresh_deliverable_status():
                 return messages
@@ -791,7 +977,7 @@ class VanguardAgent:
                     [*messages, {"role": "user", "content": lock_msg}]
                 )
 
-        # 3. Pre-lock Soft Checkpoint Warning at Turn 12 / 28% budget
+        # 4. Pre-lock Soft Checkpoint Warning at Turn 12 / 28% budget
         if not self._deliverable_checkpoint_fired and (turn_idx >= soft_turn or soft_cost):
             self._deliverable_checkpoint_fired = True
             if await self._refresh_deliverable_status():
@@ -814,7 +1000,7 @@ class VanguardAgent:
         *,
         tools: list[dict[str, Any]] | None = None,
     ) -> str:
-        """Executes emergency tool-enabled deliverable packaging (if configured) then final wrap-up."""
+        """Executes emergency tool-enabled deliverable packaging (including stale-v1 overwrite) then wrap-up."""
         existing = str(self.session.effective_final_message).strip()
         left = self.session.time_left()
         if left is not None and left <= 4.0:
@@ -834,13 +1020,38 @@ class VanguardAgent:
         ):
             await self._refresh_deliverable_status()
             self._in_emergency_packaging = True
-            try:
-                status_line = (
-                    f"\n[CURRENT DISK STATUS: VALID DELIVERABLE PRESENT ({', '.join(self.verified_deliverable_paths[:3])}) — "
-                    "verify completeness/MCP actions and call `commit_final_summary`!]"
-                    if self.has_valid_deliverable
-                    else "\n[CURRENT DISK STATUS: 0 DELIVERABLES ON DISK — WRITE DELIVERABLES ON TURN 1 NOW!]"
+            last_sync = self._last_deliverable_sync_turn or 1
+            unsynced_wrap = max(0, self._current_turn - last_sync)
+            stale_at_wrap = bool(
+                self.has_valid_deliverable
+                and self.verified_deliverable_paths
+                and (
+                    (self._deliverable_revision <= 1 and unsynced_wrap >= 6)
+                    or unsynced_wrap >= 12
                 )
+            )
+            if stale_at_wrap:
+                self._stale_deliverable_lock_active = True
+                self._stale_lock_turns = 1
+            wrap_entry_rev = self._deliverable_revision
+            try:
+                if not self.has_valid_deliverable:
+                    status_line = "\n[CURRENT DISK STATUS: 0 DELIVERABLES ON DISK — WRITE DELIVERABLES ON EMERGENCY TURN 1 NOW!]"
+                elif stale_at_wrap:
+                    status_line = (
+                        f"\n[CRITICAL STALE DELIVERABLE WARNING: `output/` ({', '.join(self.verified_deliverable_paths[:3])}) "
+                        f"STILL HOLDS OLD REVISION v{self._deliverable_revision} FROM TURN {last_sync} ({unsynced_wrap} turns ago)! "
+                        "Any FEA, Neher-McGrath, LCC, or MILP calculations you solved in `/tmp/_vanguard/` after "
+                        f"Turn {last_sync} ARE NOT IN `output/` YET! On Emergency Turn 1, IMMEDIATELY run/update "
+                        "your deliverable packager (atomic staging -> `shutil.copy2`) to overwrite `output/` with "
+                        "your latest solved v2/v3 results, then call `commit_final_summary`!]"
+                    )
+                else:
+                    status_line = (
+                        f"\n[CURRENT DISK STATUS: UP-TO-DATE DELIVERABLE PRESENT ({', '.join(self.verified_deliverable_paths[:3])}, "
+                        f"revision v{self._deliverable_revision} synced at Turn {last_sync}) — "
+                        "verify completeness/MCP actions and call `commit_final_summary`!]"
+                    )
                 work_msgs = merge_adjacent_users(
                     [
                         *work_msgs,
@@ -897,11 +1108,33 @@ class VanguardAgent:
                         )
                         em_tool_msgs, _ = await self._execute_turn_calls(em_reply.calls)
                         work_msgs.extend(em_tool_msgs)
+                        rem_turns = self.wrap_up_tool_turns - (em_idx + 1)
                         if only_commit and self._pending_committed_summary:
+                            if (
+                                stale_at_wrap
+                                and self._deliverable_revision <= wrap_entry_rev
+                                and rem_turns >= 2
+                                and em_idx == 0
+                            ):
+                                work_msgs = merge_adjacent_users(
+                                    [
+                                        *work_msgs,
+                                        {
+                                            "role": "user",
+                                            "content": (
+                                                "[EMERGENCY STALE V1 REMINDER: You called `commit_final_summary`, "
+                                                f"but `output/` STILL holds old revision v{self._deliverable_revision} "
+                                                f"from Turn {last_sync}! If you computed newer results in `/tmp/_vanguard/`, "
+                                                "execute your deliverable packager NOW to overwrite `output/`; otherwise "
+                                                "call `commit_final_summary` again to confirm v1 is final.]"
+                                            ),
+                                        },
+                                    ]
+                                )
+                                continue
                             if self.has_valid_deliverable or self.mcp_supervisor.has_tools:
                                 self.session.draft_final_message = self._pending_committed_summary
                                 return self._pending_committed_summary
-                        rem_turns = self.wrap_up_tool_turns - (em_idx + 1)
                         if not self.has_valid_deliverable and rem_turns > 0:
                             work_msgs = merge_adjacent_users(
                                 [
@@ -953,6 +1186,7 @@ class VanguardAgent:
                     break
             finally:
                 self._in_emergency_packaging = False
+                self._stale_deliverable_lock_active = False
 
         wrap_msgs = merge_adjacent_users(
             [*work_msgs, {"role": "user", "content": WRAP_UP_PROMPT}]
@@ -1033,6 +1267,7 @@ class VanguardAgent:
         consecutive_thinking_exhausted = 0
 
         for _turn in range(self.max_turns):
+            self._current_turn = _turn + 1
             if self.session.cancelled.is_set():
                 raise Cancelled(self.session.cancel_reason or "cancelled")
 

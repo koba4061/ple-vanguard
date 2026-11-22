@@ -597,7 +597,7 @@ def _audit_ifc_file(path: str) -> tuple[list[str], list[str], list[str]]:
     return crit, warns, cad_issues
 
 
-def _render_pdf_pages(path: str, renders_dir: str, prefix: str | None = None, max_pages: int = 3) -> tuple[list[str], list[str], list[str]]:
+def _render_pdf_pages(path: str, renders_dir: str, prefix: str | None = None, max_pages: int = 2) -> tuple[list[str], list[str], list[str]]:
     """Render up to first ``max_pages`` of a PDF via PyMuPDF (fitz) if installed."""
     crit: list[str] = []
     warns: list[str] = []
@@ -701,7 +701,7 @@ def _audit_docx_file(path: str, recalc_dir: str, renders_dir: str, render_visual
                         pdf_path,
                         renders_dir,
                         prefix=f"{_Path(path).stem}_{stem_hash}_docx",
-                        max_pages=3,
+                        max_pages=2,
                     )
                     warns.extend(p_warns)
                     pngs.extend(p_pngs)
@@ -1189,11 +1189,22 @@ def _run_audit_engine(
                 total_deliverable_count += 1
                 total_deliverable_bytes += size_bytes
                 ext = _os.path.splitext(fname)[1].lower()
+                mtime_ns = int(
+                    getattr(st, "st_mtime_ns", int(st.st_mtime * 1_000_000_000))
+                )
+                sha256_hex = ""
+                if 0 < size_bytes <= _MAX_SINGLE_FILE_BYTES:
+                    try:
+                        sha256_hex = _sha256_prefix(full_f, max_bytes=4 * 1024 * 1024)
+                    except OSError:
+                        sha256_hex = ""
 
                 file_record: dict[str, Any] = {
                     "path": full_f,
                     "rel_path": rel_f,
                     "size_bytes": size_bytes,
+                    "mtime_ns": mtime_ns,
+                    "sha256": sha256_hex,
                     "ext": ext,
                 }
 
@@ -1241,7 +1252,7 @@ def _run_audit_engine(
                     elif ext == ".pdf":
                         if render_visuals:
                             p_crit, p_warn, p_pngs = _render_pdf_pages(
-                                full_f, renders_dir, max_pages=3
+                                full_f, renders_dir, max_pages=2
                             )
                             critical_errors.extend(p_crit)
                             warnings.extend(p_warn)

@@ -18,7 +18,7 @@ from .protocol_bridge import (
     run_server,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.6.0"
 
 __all__ = [
     "AuditReport",

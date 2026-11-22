@@ -1247,3 +1247,141 @@ async def test_hard_gate_unlocks_upon_v1_deliverable_and_mcp_breadth_nudge(
     finally:
         stop_event.set()
         await server_task
+
+
+@pytest.mark.asyncio
+async def test_stale_v1_sync_gate_and_visual_render_cap(tmp_path: pathlib.Path):
+    """Verifies `v0.6.0` Periodic v2 Deliverable Sync Gate + `MAX_VISUAL_RENDER_READS=3`."""
+    ws_dir = tmp_path / "workspace"
+    ws_dir.mkdir(parents=True)
+    (ws_dir / "spec.txt").write_text("Allowable drift = h/400\n", encoding="utf-8")
+    (ws_dir / "input_plan.png").write_bytes(TINY_PNG)
+    renders_dir = tmp_path / "tmp" / "_vanguard" / "renders"
+    renders_dir.mkdir(parents=True)
+    for i in range(1, 5):
+        (renders_dir / f"p{i}.png").write_bytes(TINY_PNG)
+
+    evaluator = _LocalEvaluatorHarness(tmp_path)
+    turn_idx = 0
+
+    async def sync_llm(kwargs: dict[str, Any], _idx: int) -> _FakeAsyncStream:
+        nonlocal turn_idx
+        turn_idx += 1
+        msgs = kwargs["messages"]
+
+        if turn_idx == 1:
+            # Write initial v1 deliverable on Turn 1 + run audit so revision v1 is registered
+            return _make_stream_turn(
+                calls=[
+                    ("write_file", {"path": "/workspace/output/report.md", "content": "# v1 stub\n"}),
+                    ("run_deliverable_audit", {"render_visuals": False}),
+                ],
+                input_tokens=2_000,
+                output_tokens=100,
+                cache_read_tokens=2_000,
+            )
+        if 2 <= turn_idx <= 5:
+            #Turns 2..5: read 4 preview PNGs in /tmp/_vanguard/renders/ + workspace input_plan.png
+            p_idx = turn_idx - 1
+            calls_list = [("read_file", {"path": f"/tmp/_vanguard/renders/p{p_idx}.png"})]
+            if turn_idx == 5:
+                calls_list.append(("read_file", {"path": "/workspace/input_plan.png"}))
+            return _make_stream_turn(
+                calls=calls_list,
+                input_tokens=2_000,
+                output_tokens=100,
+                cache_read_tokens=2_000,
+            )
+        if turn_idx == 6:
+            # Verify 4th scratch render read (`p4.png`) hit MAX_VISUAL_RENDER_READS=3, while workspace `input_plan.png` succeeded!
+            recent_tools = [m["content"] for m in msgs[-3:] if m.get("role") == "tool"]
+            assert any("VISUAL RENDER INSPECTION CAP REACHED (3/3" in str(c) for c in recent_tools)
+            assert any(isinstance(c, list) for c in recent_tools), "Workspace input PNG must NOT be capped!"
+            # Cross 62% of $0.20 budget ($0.14) while only writing to /tmp/_vanguard/ (unsynced_turns >= 6 at Turn 7!)
+            return _make_stream_turn(
+                calls=[("write_file", {"path": "/tmp/_vanguard/solve_v2.py", "content": "opt = 192.4\n"})],
+                input_tokens=20_000,
+                output_tokens=14_000,
+                cache_read_tokens=20_000,
+            )
+        if turn_idx == 7:
+            # Turn 7 (`unsynced_turns = 7 - 1 = 6`, `cost >= 0.62 * 0.20`, `rev == 1`) -> Sync Gate MUST be active!
+            assert "MANDATORY DELIVERABLE SYNC GATE NOW ACTIVE" in str(msgs[-1]["content"]), f"t7: {msgs[-1]}"
+            # Try blocked `read_file` first (advances `_stale_lock_turns` to 1)
+            return _make_stream_turn(
+                calls=[("read_file", {"path": "spec.txt"})],
+                input_tokens=1_000,
+                output_tokens=50,
+                cache_read_tokens=1_000,
+            )
+        if turn_idx == 8:
+            tool_outs = [str(m["content"]) for m in msgs[-2:] if m.get("role") == "tool"]
+            assert any("MANDATORY DELIVERABLE SYNC GATE BLOCKED `read_file`" in o for o in tool_outs)
+            # Exploratory `cat` MUST also be blocked now that `_stale_lock_turns >= 1`!
+            return _make_stream_turn(
+                calls=[("bash", {"command": "cat /workspace/spec.txt"})],
+                input_tokens=1_000,
+                output_tokens=50,
+                cache_read_tokens=1_000,
+            )
+        if turn_idx == 9:
+            tool_outs = [str(m["content"]) for m in msgs[-2:] if m.get("role") == "tool"]
+            assert any("MANDATORY DELIVERABLE SYNC GATE BLOCKED EXPLORATORY BASH" in o for o in tool_outs)
+            # Overwrite `output/report.md` with solved v2 -> Sync Gate MUST unlock (`revision v2`)!
+            return _make_stream_turn(
+                calls=[
+                    (
+                        "write_file",
+                        {"path": "/workspace/output/report.md", "content": "# v2 OPTIMAL: 192.4 plf <= 417.0 plf\n"},
+                    )
+                ],
+                input_tokens=1_000,
+                output_tokens=50,
+                cache_read_tokens=1_000,
+            )
+        tool_outs = [str(m["content"]) for m in msgs[-2:] if m.get("role") == "tool"]
+        assert any("HARNESS SYNC GATE UNLOCKED: Verified updated deliverable revision v2" in o for o in tool_outs), f"t10: {tool_outs}"
+        return _make_stream_turn(text="Synced v2 optimal deliverable (192.4 plf).")
+
+    fake_openai = _ScriptedOpenAIClient(sync_llm)
+
+    async def handler(session):
+        mc = ModelClient(
+            model_name="gemini-4-argon",
+            model_api="google-cloud/gemini-4-argon",
+            session=session,
+            client=fake_openai,
+        )
+        return await solve(
+            session,
+            model_client=mc,
+            max_task_cost_usd=0.20,
+            enable_baseline_snapshot=True,
+            enable_auto_audit=True,
+            verify_max_rounds=0,
+            scratch_root=(tmp_path / "tmp" / "_vanguard").as_posix(),
+        )
+
+    port, stop_event, server_task = await _start_ephemeral_server(handler)
+    try:
+        async with ws_connect(
+            f"ws://127.0.0.1:{port}", max_size=16 * 1024 * 1024
+        ) as ws:
+            done = await evaluator.drive_session(
+                ws,
+                {
+                    "type": "task",
+                    "protocol": 1,
+                    "session": "sync-gate-v2-01",
+                    "instruction": "Optimize diaphragm and update /workspace/output/report.md.",
+                    "workdir": "/workspace",
+                    "limits": {"agent_timeout_sec": 1800, "exec_timeout_sec": 60},
+                    "mcp_servers": [],
+                },
+            )
+        assert done["type"] == "done", done
+        assert "Synced v2 optimal deliverable" in done["final_message"]
+        assert "v2 OPTIMAL: 192.4 plf" in (ws_dir / "output" / "report.md").read_text(encoding="utf-8")
+    finally:
+        stop_event.set()
+        await server_task

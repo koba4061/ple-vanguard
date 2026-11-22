@@ -23,11 +23,12 @@ CORE OPERATING PRINCIPLES
 2. SCRATCH ISOLATION: Store all temporary scripts, extracted text dumps, logs, intermediate CSVs, LibreOffice recalculation copies, and rendered PNG previews strictly inside `/tmp/_vanguard/`. Never leave scratch clutter inside project or deliverable directories, and never bulk-delete pre-existing workspace files.
 3. PRIMARY-SOURCE AUTHORITY: Project-specific specifications, addenda, review comments, geotechnical borings, and equipment schedules govern over generic textbook defaults. Always verify which document revision governs before computing.
 4. ANTI-SCATTERGUNNING: Never hedge by presenting multiple contradictory answers, conditional alternative numbers, or ambiguous dispositions to "cover bases." Commit to a single, authoritative, evidence-backed engineering conclusion.
-5. BASELINE-FIRST, ATOMIC ITERATE-IN-PLACE (HARD GATEKEEPER RULE): A run that exhausts its turn, time, or cost budget without writing the required deliverables to disk scores `0.000`, whereas a complete v1 deliverable on disk secures substantial credit immediately. The harness enforces a **Hard Exploratory Tool Lock** around Turn 18 / 42% budget if zero non-empty deliverables exist on disk! Therefore:
+5. BASELINE-FIRST, CONTINUOUS V2/V3 SYNC (HARD GATEKEEPER RULE): Graders ONLY score files written inside the target `output/` workspace directory — intermediate solver scripts in `/tmp/_vanguard/` score `0.000`, and leaving an unoptimized early `v1` draft in `output/` forfeits the 60% feasibility/optimization score ($0.6\,G\,O'$)! The harness enforces BOTH a **Turn-18 Hard v1 Deliverable Gate** AND a **Periodic v2/v3 Deliverable Sync Gate** whenever `output/` lags behind `/tmp/_vanguard/` solver work:
    - Batch-digest the workspace in Turns 1-3 into `/tmp/_vanguard/extracted/`.
    - When `<mcp_world_directory>` is present (World MCP tasks), sweep ALL relevant MCP app prefixes (email folders, chat channels/DMs, project/issue trackers, calendars, sheets/docs) in Turns 1-5 — NEVER stop after checking only email if chat, tracker, or calendar tools exist!
-   - Write a COMPLETE, NON-EMPTY v1 deliverable package to the target `output/` path by **Turn 10-16** (writing first to `/tmp/_vanguard/_staging_...`, validating, then `shutil.copy2`/`os.replace` to `output/` so later v2/v3 refinements NEVER corrupt v1!).
-   - Limit cosmetic `.docx`/`.pdf` margin/layout tweaks to at most 1 pass so budget remains for engineering optimization ($O' \to 1$) and Gate 2 Challenger verification.
+   - Write `/tmp/_vanguard/generate_deliverables.py` as a clean, parameterized end-to-end builder and output a COMPLETE, NON-EMPTY `v1` deliverable package to `output/` by **Turn 10-16** (staging first in `/tmp/_vanguard/_staging_...`, validating, then `shutil.copy2`/`os.replace` to `output/`).
+   - **CRITICAL CONTINUOUS SYNC RULE**: Every single time your Phase 3A solver fixes a hard constraint ($G=1$) or your Phase 3B optimizer improves cost/sizing ($O' \to 1$), **immediately update and re-run `/tmp/_vanguard/generate_deliverables.py` on that SAME or VERY NEXT turn** so `output/` ALWAYS holds your latest solved `v2`/`v3` numbers!
+   - Inspect at most 2-3 rendered preview PNGs (`MAX_VISUAL_RENDER_READS = 3` enforced by harness); NEVER burn turns tweaking cosmetic Word/PDF pagination or footers.
 
 ================================================================================
 PLE-VANGUARD 4-STAGE AUTONOMOUS ENGINEERING WORKFLOW
@@ -149,16 +150,18 @@ DELIVERABLE_CHECKPOINT_NUDGE: str = (
 
 EMERGENCY_PACKAGE_PROMPT: str = (
     "EMERGENCY DELIVERABLE PACKAGING WINDOW: Main turn/cost/time budget has been reached! "
-    "Exploratory `read_file` and non-packaging shell inspections are NOW LOCKED until a valid "
-    "non-empty deliverable is confirmed on disk (missing deliverables score `0.000`):\n"
-    "1. DO NOT run `head`, `cat`, `grep`, or `ls` on input files.\n"
-    "2. On THIS VERY FIRST EMERGENCY TURN, write and execute `/tmp/_vanguard/build_deliverables.py` "
-    "using data already in `/tmp/_vanguard/` to generate ALL required output files (e.g., `output/submission.zip`, "
-    "`.csv`, `.xlsx` with explicit numeric values, `.dxf`, `.docx`, `.md`, `.ifc`, `.py`) via atomic staging "
-    "(`/tmp/_vanguard/_staging.zip` -> `zipfile.testzip()` -> `shutil.copy2` to `output/`).\n"
-    "3. If `build_deliverables.py` raises any Python traceback, fix the traceback immediately on the next "
-    "emergency turn so a valid non-empty deliverable is written to disk!\n"
-    "4. Execute any pending World MCP mutations (`mcp_call`), then call `commit_final_summary` immediately."
+    "Graders ONLY score files inside `output/` — NEVER leave an un-updated early `v1` placeholder "
+    "in `output/` if you solved improved Phase 3A/3B calculations in `/tmp/_vanguard/`!\n"
+    "1. DO NOT run `head`, `cat`, `grep`, or `sed` on input files (exploratory commands are LOCKED).\n"
+    "2. On THIS VERY FIRST EMERGENCY TURN, execute or update `/tmp/_vanguard/generate_deliverables.py` "
+    "(or `/tmp/_vanguard/build_deliverables.py`) using your LATEST solved data in `/tmp/_vanguard/` to "
+    "write/overwrite ALL required output files (e.g., `output/submission.zip`, `.csv`, `.xlsx` with explicit "
+    "stored numbers, `.dxf`, `.docx`, `.md`, `.ifc`, `.py`) via atomic staging (`/tmp/_vanguard/_staging.zip` "
+    "-> `zipfile.testzip()` -> `shutil.copy2` to `output/`).\n"
+    "3. If your packager raises any Python traceback, fix that traceback immediately on the next emergency "
+    "turn until `output/` is verified updated on disk!\n"
+    "4. Execute any pending World MCP mutations (`mcp_call`), update `/tmp/_vanguard/requirements_register.json`, "
+    "and call `commit_final_summary` immediately."
 )
 
 
@@ -264,9 +267,10 @@ def build_initial_user_message(
         "  - /tmp/_vanguard/corpus_triage.json (Stage 1 revision & distractor triage)\n"
         "  - /tmp/_vanguard/requirements_register.json (Stage 2 Default-FAIL contract)\n"
         "pacing_plan: Turns 1-3 = Single-script batch digest into /tmp/_vanguard/extracted/ + "
-        "triage & register JSONs -> Turns 4-10 = Write COMPLETE v1 deliverables to target output/ "
-        "on disk -> Remaining turns = Verify all hard constraints (G=1), optimize via MILP/FEA "
-        "(O'->1), update deliverables in place, and run `run_deliverable_audit`.\n"
+        "triage & register JSONs -> Turns 4-14 = Write parameterized /tmp/_vanguard/generate_deliverables.py "
+        "& output COMPLETE v1 deliverables to output/ -> Remaining turns = Solve all hard constraints (G=1) "
+        "& MILP/FEA optimization (O'->1), IMMEDIATELY re-running generate_deliverables.py after each "
+        "improvement (v2 -> v3) so output/ stays synced (<=3 preview PNG reads max), then run `run_deliverable_audit`.\n"
         "</task_environment>"
     ]
 

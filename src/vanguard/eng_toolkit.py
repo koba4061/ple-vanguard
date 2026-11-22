@@ -1500,17 +1500,20 @@ def inspect_xlsx_workbook(xlsx_path: str) -> dict[str, Any]:
     if not p.is_file():
         raise FileNotFoundError(f"Workbook not found: {xlsx_path}")
 
+    openpyxl_sheets: list[str] = []
+    openpyxl_formulas = 0
+    openpyxl_uncached: list[str] = []
+    openpyxl_errors: list[str] = []
+    has_openpyxl = False
     try:
         import openpyxl  # type: ignore
 
+        has_openpyxl = True
         wb_f = openpyxl.load_workbook(p, data_only=False)
         wb_v = openpyxl.load_workbook(p, data_only=True)
         try:
-            sheets = list(wb_f.sheetnames)
-            formula_count = 0
-            uncached_cells: list[str] = []
-            error_cells: list[str] = []
-            for sh in sheets:
+            openpyxl_sheets = list(wb_f.sheetnames)
+            for sh in openpyxl_sheets:
                 ws_f = wb_f[sh]
                 ws_v = wb_v[sh]
                 for row in ws_f.iter_rows():
@@ -1523,27 +1526,21 @@ def inspect_xlsx_workbook(xlsx_path: str) -> dict[str, Any]:
                             getattr(cell_f, "data_type", "") == "f"
                         )
                         if is_f:
-                            formula_count += 1
+                            openpyxl_formulas += 1
                             if vv is None:
-                                uncached_cells.append(f"{sh}!{coord}")
+                                openpyxl_uncached.append(f"{sh}!{coord}")
                         for text_val in (fv, vv):
                             if isinstance(text_val, str) and any(
                                 tok in text_val for tok in _XLSX_ERROR_TOKENS
                             ):
-                                error_cells.append(f"{sh}!{coord}:{text_val}")
+                                openpyxl_errors.append(f"{sh}!{coord}:{text_val}")
                                 break
-            return {
-                "backend": "openpyxl",
-                "sheets": sheets,
-                "formula_count": formula_count,
-                "uncached_cells": uncached_cells,
-                "error_cells": error_cells,
-                "ok": len(error_cells) == 0 and len(uncached_cells) == 0,
-            }
         finally:
             wb_f.close()
             wb_v.close()
     except ImportError:
+        pass
+    except Exception:
         pass
 
     sheets_std: list[str] = []
@@ -1604,13 +1601,17 @@ def inspect_xlsx_workbook(xlsx_path: str) -> dict[str, Any]:
                 if ctype == "e" or any(tok in f_txt or tok == v_txt.strip() for tok in _XLSX_ERROR_TOKENS):
                     errors_std.append(f"{sname}!{coord}:{v_txt or f_txt}")
 
+    merged_sheets = openpyxl_sheets or sheets_std
+    merged_formulas = max(openpyxl_formulas, formula_count_std)
+    merged_uncached = list(dict.fromkeys([*uncached_std, *openpyxl_uncached]))
+    merged_errors = list(dict.fromkeys([*errors_std, *openpyxl_errors]))
     return {
-        "backend": "stdlib_ooxml",
-        "sheets": sheets_std,
-        "formula_count": formula_count_std,
-        "uncached_cells": uncached_std,
-        "error_cells": errors_std,
-        "ok": len(errors_std) == 0 and len(uncached_std) == 0,
+        "backend": "openpyxl+ooxml" if has_openpyxl else "stdlib_ooxml",
+        "sheets": merged_sheets,
+        "formula_count": merged_formulas,
+        "uncached_cells": merged_uncached,
+        "error_cells": merged_errors,
+        "ok": len(merged_errors) == 0 and len(merged_uncached) == 0,
     }
 
 
