@@ -221,7 +221,7 @@ def test_ifc4_skeleton_and_extruded_box_builder_metre_and_foot(
     assert len(f_m.by_type("IfcSite")) == 1
     assert len(f_m.by_type("IfcBuilding")) == 1
     assert len(f_m.by_type("IfcBuildingStorey")) == 1
-    assert len(f_m.by_type("IfcRelAggregations")) == 3
+    assert len(f_m.by_type("IfcRelAggregates")) == 3
 
     box1 = tk.add_ifc_extruded_box(
         bundle_m,
@@ -255,7 +255,7 @@ def test_ifc4_skeleton_and_extruded_box_builder_metre_and_foot(
     assert pset_rels[0].RelatingPropertyDefinition.Name == "Pset_Equipment"
     assert len(pset_rels[0].RelatingPropertyDefinition.HasProperties) == 4
 
-    # Verify IfcBuilding massing block uses IfcRelAggregations on site (not IfcRelContainedInSpatialStructure)
+    # Verify IfcBuilding massing block uses IfcRelAggregates on site (not IfcRelContainedInSpatialStructure)
     bldg_b = tk.add_ifc_extruded_box(
         f_m,
         bundle_m["body_context"],
@@ -267,7 +267,7 @@ def test_ifc4_skeleton_and_extruded_box_builder_metre_and_foot(
     )
     assert bldg_b.is_a() == "IfcBuilding"
     site_aggs = [
-        r for r in f_m.by_type("IfcRelAggregations") if r.RelatingObject == bundle_m["site"]
+        r for r in f_m.by_type("IfcRelAggregates") if r.RelatingObject == bundle_m["site"]
     ]
     assert any(bldg_b in r.RelatedObjects for r in site_aggs)
 

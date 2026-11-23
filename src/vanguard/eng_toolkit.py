@@ -2075,7 +2075,17 @@ def extract_ifc_world_aabbs(
             "elements": [],
         }
 
-    ifc = ifcopenshell.open(str(p))
+    try:
+        ifc = ifcopenshell.open(str(p))
+    except Exception:
+        raw = p.read_text(encoding="utf-8", errors="replace")
+        valid_header = ("ISO-10303-21" in raw[:4096]) or ("ifcXML" in raw[:4096])
+        return {
+            "backend": "stdlib_ifc",
+            "valid_header": valid_header,
+            "unit_scale_to_m": None,
+            "elements": [],
+        }
     unit_scale: float | None = None
     try:
         import ifcopenshell.util.unit  # type: ignore
@@ -2204,7 +2214,7 @@ def create_ifc4_project_skeleton(
     Builds ``IfcProject``, ``IfcUnitAssignment`` (``METRE`` or ``FOOT``), 3D
     ``IfcGeometricRepresentationContext`` (``ContextType="Model"``) + ``"Body"``
     ``IfcGeometricRepresentationSubContext``, and ``IfcSite -> IfcBuilding ->
-    IfcBuildingStorey`` aggregated via ``IfcRelAggregations`` with 3D
+    IfcBuildingStorey`` aggregated via ``IfcRelAggregates`` with 3D
     ``IfcLocalPlacement`` at origin.
     """
     import ifcopenshell  # type: ignore
@@ -2356,21 +2366,21 @@ def create_ifc4_project_skeleton(
     )
 
     f.create_entity(
-        "IfcRelAggregations",
+        "IfcRelAggregates",
         GlobalId=_new_ifc_guid(ifcopenshell),
         Name="ProjectToSite",
         RelatingObject=proj,
         RelatedObjects=[site],
     )
     f.create_entity(
-        "IfcRelAggregations",
+        "IfcRelAggregates",
         GlobalId=_new_ifc_guid(ifcopenshell),
         Name="SiteToBuilding",
         RelatingObject=site,
         RelatedObjects=[bldg],
     )
     f.create_entity(
-        "IfcRelAggregations",
+        "IfcRelAggregates",
         GlobalId=_new_ifc_guid(ifcopenshell),
         Name="BuildingToStorey",
         RelatingObject=bldg,
@@ -2519,7 +2529,7 @@ def add_ifc_extruded_box(
     if spatial_container is not None:
         if ifc_class in spatial_classes:
             existing_agg = None
-            for rel in f.by_type("IfcRelAggregations"):
+            for rel in f.by_type("IfcRelAggregates"):
                 if getattr(rel, "RelatingObject", None) == spatial_container:
                     existing_agg = rel
                     break
@@ -2527,7 +2537,7 @@ def add_ifc_extruded_box(
                 existing_agg.RelatedObjects = list(existing_agg.RelatedObjects) + [elem]
             else:
                 f.create_entity(
-                    "IfcRelAggregations",
+                    "IfcRelAggregates",
                     GlobalId=_new_ifc_guid(_ifc_mod),
                     Name="SpatialAggregation",
                     RelatingObject=spatial_container,
