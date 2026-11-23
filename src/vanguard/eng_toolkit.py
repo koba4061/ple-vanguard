@@ -27,6 +27,7 @@ import posixpath
 import shutil
 import subprocess
 from typing import Any, Sequence
+import uuid
 import warnings
 import xml.etree.ElementTree as ET
 import zipfile
@@ -1199,14 +1200,360 @@ def terzaghi_1d_consolidation_settlement_in(
     )
 
 
-def broad_crested_weir_flow(coeff_c: float, length_ft: float, head_ft: float) -> float:
-    """Compute emergency spillway / broad-crested weir discharge Q = C * L * H^1.5 (cfs)."""
+def broad_crested_weir_flow(
+    coeff_c: float,
+    length: float | None = None,
+    head: float | None = None,
+    *,
+    length_ft: float | None = None,
+    head_ft: float | None = None,
+) -> float:
+    """Compute broad-crested weir discharge Q = C * L * H^1.5 for H > 0 (0.0 for H <= 0)."""
     c_val = assert_positive_finite("coeff_c", coeff_c, allow_zero=False)
-    l_val = assert_positive_finite("length_ft", length_ft, allow_zero=True)
-    h_val = assert_positive_finite("head_ft", head_ft, allow_zero=True)
-    if l_val == 0.0 or h_val == 0.0:
+    eff_len = length if length is not None else length_ft
+    eff_head = head if head is not None else head_ft
+    if eff_len is None:
+        raise ValueError("length (or length_ft) must be provided")
+    if eff_head is None:
+        raise ValueError("head (or head_ft) must be provided")
+    l_val = assert_positive_finite("length", eff_len, allow_zero=True)
+    h_val = _ensure_finite("head", eff_head)
+    if l_val == 0.0 or h_val <= 0.0:
         return 0.0
     return c_val * l_val * (h_val**1.5)
+
+
+def required_weir_head(
+    flow_q: float,
+    coeff_c: float,
+    length: float | None = None,
+    *,
+    length_ft: float | None = None,
+) -> float:
+    """Compute required hydraulic head H = (Q / (C * L))^(2/3) over a broad-crested weir."""
+    q_val = assert_positive_finite("flow_q", flow_q, allow_zero=True)
+    c_val = assert_positive_finite("coeff_c", coeff_c, allow_zero=False)
+    eff_len = length if length is not None else length_ft
+    if eff_len is None:
+        raise ValueError("length (or length_ft) must be provided")
+    l_val = assert_positive_finite("length", eff_len, allow_zero=False)
+    if q_val == 0.0:
+        return 0.0
+    return (q_val / (c_val * l_val)) ** (2.0 / 3.0)
+
+
+def verify_diaphragm_equilibrium_and_load_factors(
+    design_philosophy: str,
+    wind_factor_used: float,
+    total_applied_shear: float,
+    wall_reactions: Sequence[float],
+    wall_coords: Sequence[float] | None = None,
+    load_centroid: float | None = None,
+    rel_tol: float = 1e-3,
+) -> dict[str, Any]:
+    """Verify ASCE 7 LRFD/ASD wind load factor consistency plus shear & torsional equilibrium.
+
+    - LRFD (ASCE 7-16/7-22 §2.3): strength-level wind load factor must be ~1.0 (rejects 0.6 ASD!).
+    - ASD  (ASCE 7-16/7-22 §2.4): allowable-stress wind load factor must be ~0.6 (rejects 1.0 LRFD!).
+    - Shear equilibrium: |sum(wall_reactions) - total_applied_shear| <= rel_tol * max(1.0, |V|).
+    - Moment equilibrium (when wall_coords and load_centroid are provided):
+      |sum(R_i * x_i) - total_applied_shear * load_centroid| <= rel_tol * moment_scale.
+    """
+    wf = _ensure_finite("wind_factor_used", wind_factor_used)
+    v_applied = _ensure_finite("total_applied_shear", total_applied_shear)
+    rtol = assert_positive_finite("rel_tol", rel_tol, allow_zero=False)
+    reactions = [_ensure_finite(f"wall_reactions[{i}]", r) for i, r in enumerate(wall_reactions)]
+
+    errors: list[str] = []
+    phil = str(design_philosophy or "").strip().upper()
+    factor_tol = max(rtol, 0.02)
+
+    if phil in ("LRFD", "ULTIMATE", "STRENGTH"):
+        if abs(wf - 1.0) > factor_tol:
+            hint = " (0.6 is the ASD factor per ASCE 7 §2.4!)" if abs(wf - 0.6) <= 0.05 else ""
+            errors.append(
+                f"LRFD design philosophy requires wind load factor ~1.0 per ASCE 7 §2.3, got {wf}{hint}"
+            )
+    elif phil in ("ASD", "ALLOWABLE"):
+        if abs(wf - 0.6) > factor_tol:
+            hint = " (1.0 is the LRFD factor per ASCE 7 §2.3!)" if abs(wf - 1.0) <= 0.05 else ""
+            errors.append(
+                f"ASD design philosophy requires wind load factor ~0.6 per ASCE 7 §2.4, got {wf}{hint}"
+            )
+    else:
+        errors.append(
+            f"Unsupported design_philosophy {design_philosophy!r}; expected 'LRFD' or 'ASD'."
+        )
+
+    if not reactions and abs(v_applied) > rtol:
+        errors.append("wall_reactions cannot be empty when total_applied_shear is non-zero.")
+
+    sum_reactions = math.fsum(reactions)
+    shear_residual = sum_reactions - v_applied
+    shear_scale = max(1.0, abs(v_applied))
+    if abs(shear_residual) > rtol * shear_scale:
+        errors.append(
+            f"Diaphragm force equilibrium violated: sum(wall_reactions)={sum_reactions:.6g} vs "
+            f"total_applied_shear={v_applied:.6g} (residual={shear_residual:.6g})"
+        )
+
+    moment_residual: float | None = None
+    if wall_coords is not None or load_centroid is not None:
+        if wall_coords is None or load_centroid is None:
+            errors.append(
+                "Both wall_coords and load_centroid must be supplied to verify moment equilibrium."
+            )
+        elif len(wall_coords) != len(reactions):
+            errors.append(
+                f"Length mismatch: wall_coords ({len(wall_coords)}) != wall_reactions ({len(reactions)})."
+            )
+        else:
+            coords = [_ensure_finite(f"wall_coords[{i}]", x) for i, x in enumerate(wall_coords)]
+            x_load = _ensure_finite("load_centroid", load_centroid)
+            resisting_moment = math.fsum(r * x for r, x in zip(reactions, coords))
+            applied_moment = v_applied * x_load
+            moment_residual = resisting_moment - applied_moment
+            char_arm = max([1.0, abs(x_load), *(abs(x) for x in coords)])
+            moment_scale = max(1.0, abs(applied_moment), abs(v_applied) * char_arm)
+            if abs(moment_residual) > rtol * moment_scale:
+                errors.append(
+                    f"Diaphragm moment equilibrium violated: sum(R_i * x_i)={resisting_moment:.6g} vs "
+                    f"V * x_centroid={applied_moment:.6g} (residual={moment_residual:.6g})"
+                )
+
+    return {
+        "valid": len(errors) == 0,
+        "errors": errors,
+        "shear_residual": float(shear_residual),
+        "moment_residual": None if moment_residual is None else float(moment_residual),
+    }
+
+
+def enforce_lv_schedule_g1_compliance(
+    circuits: Sequence[dict[str, Any]],
+    catalog: Sequence[dict[str, Any]],
+    *,
+    voltage_ll: float = 480.0,
+    phases: int = 3,
+    max_branch_vd_pct: float = 3.0,
+    max_total_vd_pct: float = 5.0,
+    margin_pct: float = 0.05,
+    max_parallel_sets: int = 8,
+) -> dict[str, Any]:
+    """Select/upsize smallest compliant cable + parallel sets across an LV circuit schedule.
+
+    Enforces for 100% of circuits:
+    - ``derated_ampacity >= required_amps`` (honoring ``required_amps`` or ``1.25 * load_amps``
+      when ``continuous=True``, while computing voltage drop at actual ``load_amps``)
+    - ``branch_vd_pct <= max_branch_vd_pct - margin_pct``
+    - ``feeder_vd_pct + branch_vd_pct <= max_total_vd_pct - margin_pct``
+    """
+    v_default = assert_positive_finite("voltage_ll", voltage_ll, allow_zero=False)
+    if phases not in (1, 3):
+        raise ValueError(f"phases must be 1 or 3, got {phases!r}")
+    max_b_vd = assert_positive_finite("max_branch_vd_pct", max_branch_vd_pct, allow_zero=False)
+    max_t_vd = assert_positive_finite("max_total_vd_pct", max_total_vd_pct, allow_zero=False)
+    marg = assert_positive_finite("margin_pct", margin_pct, allow_zero=True)
+    if not isinstance(max_parallel_sets, int) or isinstance(max_parallel_sets, bool) or max_parallel_sets < 1:
+        raise ValueError(f"max_parallel_sets must be an int >= 1, got {max_parallel_sets!r}")
+    if not catalog:
+        raise ValueError("catalog must be non-empty")
+
+    norm_cat: list[dict[str, Any]] = []
+    for idx, entry in enumerate(catalog):
+        size_label = str(entry.get("size") or entry.get("gauge") or f"opt_{idx}")
+        amp75 = assert_positive_finite(
+            f"catalog[{idx}].ampacity_75c",
+            entry.get("ampacity_75c", entry.get("ampacity", 0.0)),
+            allow_zero=False,
+        )
+        r_val = assert_positive_finite(
+            f"catalog[{idx}].r_ohm_per_kft", entry["r_ohm_per_kft"], allow_zero=True
+        )
+        x_val = _ensure_finite(
+            f"catalog[{idx}].x_ohm_per_kft", entry.get("x_ohm_per_kft", 0.0)
+        )
+        raw_cost = entry.get("unit_cost_per_ft")
+        u_cost = _ensure_finite(f"catalog[{idx}].unit_cost_per_ft", raw_cost) if raw_cost is not None else None
+        norm_cat.append(
+            {
+                "idx": idx,
+                "size": size_label,
+                "ampacity_75c": amp75,
+                "r_ohm_per_kft": r_val,
+                "x_ohm_per_kft": x_val,
+                "unit_cost_per_ft": u_cost,
+                "allow_parallel": bool(entry.get("allow_parallel", True)),
+            }
+        )
+
+    eff_branch_cap = max_b_vd - marg
+    eff_total_cap = max_t_vd - marg
+
+    updated_circuits: list[dict[str, Any]] = []
+    violations: list[dict[str, Any]] = []
+    margins_seen: list[float] = []
+
+    for c_idx, ckt in enumerate(circuits):
+        cid = str(ckt.get("id") or ckt.get("circuit_id") or ckt.get("name") or f"CKT-{c_idx + 1}")
+        load_a = assert_positive_finite(
+            f"{cid}.load_amps", ckt.get("load_amps", ckt.get("current_a", 0.0)), allow_zero=True
+        )
+        if ckt.get("required_amps") is not None:
+            req_a = max(
+                load_a,
+                assert_positive_finite(f"{cid}.required_amps", ckt["required_amps"], allow_zero=True),
+            )
+        elif bool(ckt.get("continuous", False)):
+            req_a = 1.25 * load_a
+        else:
+            req_a = load_a
+
+        len_ft = assert_positive_finite(
+            f"{cid}.length_ft",
+            ckt.get("length_ft", ckt.get("length_one_way_ft", 0.0)),
+            allow_zero=True,
+        )
+        feeder_vd = assert_positive_finite(
+            f"{cid}.feeder_vd_pct", ckt.get("feeder_vd_pct", 0.0), allow_zero=True
+        )
+        derating = assert_positive_finite(
+            f"{cid}.derating_factor", ckt.get("derating_factor", 1.0), allow_zero=False
+        )
+        pf = _ensure_finite(f"{cid}.power_factor", ckt.get("power_factor", ckt.get("pf", 0.85)))
+        ckt_phases = int(ckt.get("phases", phases))
+        ckt_v = assert_positive_finite(
+            f"{cid}.voltage_ll", ckt.get("voltage_ll", ckt.get("voltage_v", v_default)), allow_zero=False
+        )
+        ckt_max_sets = int(ckt.get("max_parallel_sets", max_parallel_sets))
+
+        best_choice: dict[str, Any] | None = None
+        best_rank: tuple[float, int, float, int] | None = None
+        fallback_choice: dict[str, Any] | None = None
+        fallback_deficit = math.inf
+
+        for n_sets in range(1, max(1, ckt_max_sets) + 1):
+            for cat in norm_cat:
+                if n_sets > 1 and not cat["allow_parallel"]:
+                    continue
+                derated_amp = n_sets * cat["ampacity_75c"] * derating
+                b_vd = ac_voltage_drop_pct(
+                    current_a=load_a,
+                    length_one_way_ft=len_ft,
+                    r_ohm_per_kft=cat["r_ohm_per_kft"],
+                    x_ohm_per_kft=cat["x_ohm_per_kft"],
+                    pf=pf,
+                    phases=ckt_phases,
+                    parallel_sets=n_sets,
+                    system_voltage_v=ckt_v,
+                )
+                t_vd = feeder_vd + b_vd
+                b_margin = max_b_vd - b_vd
+                t_margin = max_t_vd - t_vd
+                vd_margin = min(b_margin, t_margin)
+
+                amp_ok = derated_amp >= req_a - 1e-9
+                vd_ok = (b_vd <= eff_branch_cap + 1e-12) and (t_vd <= eff_total_cap + 1e-12)
+
+                eff_cost_per_ft = (
+                    float(n_sets) * cat["unit_cost_per_ft"]
+                    if cat["unit_cost_per_ft"] is not None
+                    else float(n_sets) * cat["ampacity_75c"]
+                )
+                cand = {
+                    "cat": cat,
+                    "parallel_sets": n_sets,
+                    "derated_ampacity": derated_amp,
+                    "branch_vd_pct": b_vd,
+                    "total_vd_pct": t_vd,
+                    "vd_margin_pct": vd_margin,
+                    "eff_cost_per_ft": eff_cost_per_ft,
+                    "amp_ok": amp_ok,
+                    "vd_ok": vd_ok,
+                }
+
+                if amp_ok and vd_ok:
+                    rank = (
+                        eff_cost_per_ft,
+                        n_sets,
+                        float(n_sets) * cat["ampacity_75c"],
+                        cat["idx"],
+                    )
+                    if best_rank is None or rank < best_rank:
+                        best_rank = rank
+                        best_choice = cand
+                else:
+                    amp_def = max(0.0, req_a - derated_amp)
+                    vd_def = max(0.0, b_vd - eff_branch_cap, t_vd - eff_total_cap)
+                    deficit_score = amp_def * 100.0 + vd_def
+                    if deficit_score < fallback_deficit:
+                        fallback_deficit = deficit_score
+                        fallback_choice = cand
+
+        chosen = best_choice if best_choice is not None else fallback_choice
+        assert chosen is not None
+        cat_sel = chosen["cat"]
+        is_compliant = best_choice is not None
+        margins_seen.append(float(chosen["vd_margin_pct"]))
+
+        u_cost = cat_sel["unit_cost_per_ft"]
+        total_cable_cost = (
+            len_ft * float(chosen["parallel_sets"]) * u_cost if u_cost is not None else None
+        )
+
+        rec = dict(ckt)
+        rec.update(
+            {
+                "id": cid,
+                "size": cat_sel["size"],
+                "cable_size": cat_sel["size"],
+                "parallel_sets": int(chosen["parallel_sets"]),
+                "required_amps": req_a,
+                "ampacity_75c": cat_sel["ampacity_75c"],
+                "derated_ampacity": chosen["derated_ampacity"],
+                "feeder_vd_pct": feeder_vd,
+                "branch_vd_pct": chosen["branch_vd_pct"],
+                "total_vd_pct": chosen["total_vd_pct"],
+                "vd_margin_pct": chosen["vd_margin_pct"],
+                "unit_cost_per_ft": u_cost,
+                "circuit_cable_cost": total_cable_cost,
+                "compliant": is_compliant,
+            }
+        )
+        updated_circuits.append(rec)
+
+        if not is_compliant:
+            reasons: list[str] = []
+            if not chosen["amp_ok"]:
+                reasons.append(
+                    f"derated_ampacity {chosen['derated_ampacity']:.2f}A < required_amps {req_a:.2f}A"
+                )
+            if chosen["branch_vd_pct"] > eff_branch_cap + 1e-12:
+                reasons.append(
+                    f"branch_vd_pct {chosen['branch_vd_pct']:.3f}% > {eff_branch_cap:.3f}%"
+                )
+            if chosen["total_vd_pct"] > eff_total_cap + 1e-12:
+                reasons.append(
+                    f"total_vd_pct {chosen['total_vd_pct']:.3f}% > {eff_total_cap:.3f}%"
+                )
+            violations.append(
+                {
+                    "id": cid,
+                    "reasons": reasons,
+                    "best_attempt_size": cat_sel["size"],
+                    "best_attempt_parallel_sets": int(chosen["parallel_sets"]),
+                    "derated_ampacity": chosen["derated_ampacity"],
+                    "branch_vd_pct": chosen["branch_vd_pct"],
+                    "total_vd_pct": chosen["total_vd_pct"],
+                }
+            )
+
+    return {
+        "all_compliant": len(violations) == 0,
+        "min_margin_pct": float(min(margins_seen)) if margins_seen else 0.0,
+        "circuits": updated_circuits,
+        "violations": violations,
+    }
 
 
 def asce7_seismic_diaphragm_fpx(
@@ -1787,6 +2134,619 @@ def extract_ifc_world_aabbs(
     }
 
 
+_IFC_GUID_ALPHABET: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$"
+
+
+def _new_ifc_guid(ifc_mod: Any = None) -> str:
+    """Generate a compliant 22-character IFC4 ``IfcGloballyUniqueId``."""
+    if ifc_mod is not None and hasattr(ifc_mod, "guid") and hasattr(ifc_mod.guid, "new"):
+        return str(ifc_mod.guid.new())
+    num = uuid.uuid4().int
+    chars = [_IFC_GUID_ALPHABET[(num >> 126) & 0x03]]
+    for k in range(1, 22):
+        shift = 126 - 6 * k
+        chars.append(_IFC_GUID_ALPHABET[(num >> shift) & 0x3F])
+    return "".join(chars)
+
+
+def _create_ifc_local_placement(
+    f: Any,
+    rel_to: Any = None,
+    xyz: Sequence[float] = (0.0, 0.0, 0.0),
+) -> Any:
+    pt = f.create_entity(
+        "IfcCartesianPoint",
+        Coordinates=(float(xyz[0]), float(xyz[1]), float(xyz[2])),
+    )
+    axis_z = f.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0))
+    axis_x = f.create_entity("IfcDirection", DirectionRatios=(1.0, 0.0, 0.0))
+    a2p = f.create_entity(
+        "IfcAxis2Placement3D",
+        Location=pt,
+        Axis=axis_z,
+        RefDirection=axis_x,
+    )
+    return f.create_entity(
+        "IfcLocalPlacement",
+        PlacementRelTo=rel_to,
+        RelativePlacement=a2p,
+    )
+
+
+def _accumulated_placement_xyz(placement: Any) -> tuple[float, float, float]:
+    """Sum pure translation offsets up an ``IfcLocalPlacement`` chain."""
+    tx, ty, tz = 0.0, 0.0, 0.0
+    cur = placement
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        rel = getattr(cur, "RelativePlacement", None)
+        loc = getattr(rel, "Location", None) if rel is not None else None
+        coords = getattr(loc, "Coordinates", None) if loc is not None else None
+        if coords is not None and len(coords) >= 2:
+            tx += float(coords[0])
+            ty += float(coords[1])
+            if len(coords) >= 3:
+                tz += float(coords[2])
+        cur = getattr(cur, "PlacementRelTo", None)
+    return (tx, ty, tz)
+
+
+def create_ifc4_project_skeleton(
+    project_name: str = "EngineeringProject",
+    site_name: str = "Site",
+    building_name: str = "Building",
+    storey_name: str = "Level 0",
+    length_unit: str = "METRE",
+) -> dict[str, Any]:
+    """Create a valid IFC4 spatial skeleton using core ``create_entity`` calls only.
+
+    Builds ``IfcProject``, ``IfcUnitAssignment`` (``METRE`` or ``FOOT``), 3D
+    ``IfcGeometricRepresentationContext`` (``ContextType="Model"``) + ``"Body"``
+    ``IfcGeometricRepresentationSubContext``, and ``IfcSite -> IfcBuilding ->
+    IfcBuildingStorey`` aggregated via ``IfcRelAggregations`` with 3D
+    ``IfcLocalPlacement`` at origin.
+    """
+    import ifcopenshell  # type: ignore
+
+    unit_key = str(length_unit or "METRE").strip().upper()
+    if unit_key in ("METRE", "METER", "METRES", "METERS", "M"):
+        norm_unit = "METRE"
+    elif unit_key in ("FOOT", "FEET", "FT"):
+        norm_unit = "FOOT"
+    else:
+        raise ValueError(f"length_unit must be 'METRE' or 'FOOT', got {length_unit!r}")
+
+    f = ifcopenshell.file(schema="IFC4")
+
+    si_len = f.create_entity("IfcSIUnit", UnitType="LENGTHUNIT", Name="METRE")
+    si_area = f.create_entity("IfcSIUnit", UnitType="AREAUNIT", Name="SQUARE_METRE")
+    si_vol = f.create_entity("IfcSIUnit", UnitType="VOLUMEUNIT", Name="CUBIC_METRE")
+    si_angle = f.create_entity("IfcSIUnit", UnitType="PLANEANGLEUNIT", Name="RADIAN")
+
+    if norm_unit == "METRE":
+        assigned_units = [si_len, si_area, si_vol, si_angle]
+    else:
+        dim_l1 = f.create_entity(
+            "IfcDimensionalExponents",
+            LengthExponent=1,
+            MassExponent=0,
+            TimeExponent=0,
+            ElectricCurrentExponent=0,
+            ThermodynamicTemperatureExponent=0,
+            AmountOfSubstanceExponent=0,
+            LuminousIntensityExponent=0,
+        )
+        dim_l2 = f.create_entity(
+            "IfcDimensionalExponents",
+            LengthExponent=2,
+            MassExponent=0,
+            TimeExponent=0,
+            ElectricCurrentExponent=0,
+            ThermodynamicTemperatureExponent=0,
+            AmountOfSubstanceExponent=0,
+            LuminousIntensityExponent=0,
+        )
+        dim_l3 = f.create_entity(
+            "IfcDimensionalExponents",
+            LengthExponent=3,
+            MassExponent=0,
+            TimeExponent=0,
+            ElectricCurrentExponent=0,
+            ThermodynamicTemperatureExponent=0,
+            AmountOfSubstanceExponent=0,
+            LuminousIntensityExponent=0,
+        )
+        foot_unit = f.create_entity(
+            "IfcConversionBasedUnit",
+            Dimensions=dim_l1,
+            UnitType="LENGTHUNIT",
+            Name="FOOT",
+            ConversionFactor=f.create_entity(
+                "IfcMeasureWithUnit",
+                ValueComponent=f.create_entity("IfcLengthMeasure", 0.3048),
+                UnitComponent=si_len,
+            ),
+        )
+        sqft_unit = f.create_entity(
+            "IfcConversionBasedUnit",
+            Dimensions=dim_l2,
+            UnitType="AREAUNIT",
+            Name="SQUARE_FOOT",
+            ConversionFactor=f.create_entity(
+                "IfcMeasureWithUnit",
+                ValueComponent=f.create_entity("IfcAreaMeasure", 0.09290304),
+                UnitComponent=si_area,
+            ),
+        )
+        cuft_unit = f.create_entity(
+            "IfcConversionBasedUnit",
+            Dimensions=dim_l3,
+            UnitType="VOLUMEUNIT",
+            Name="CUBIC_FOOT",
+            ConversionFactor=f.create_entity(
+                "IfcMeasureWithUnit",
+                ValueComponent=f.create_entity("IfcVolumeMeasure", 0.028316846592),
+                UnitComponent=si_vol,
+            ),
+        )
+        assigned_units = [foot_unit, sqft_unit, cuft_unit, si_angle]
+
+    unit_assignment = f.create_entity("IfcUnitAssignment", Units=assigned_units)
+
+    origin_3d = f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0))
+    dir_z = f.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0))
+    dir_x = f.create_entity("IfcDirection", DirectionRatios=(1.0, 0.0, 0.0))
+    wcs = f.create_entity(
+        "IfcAxis2Placement3D",
+        Location=origin_3d,
+        Axis=dir_z,
+        RefDirection=dir_x,
+    )
+    ctx = f.create_entity(
+        "IfcGeometricRepresentationContext",
+        ContextIdentifier="Model",
+        ContextType="Model",
+        CoordinateSpaceDimension=3,
+        Precision=1e-5,
+        WorldCoordinateSystem=wcs,
+    )
+    body_ctx = f.create_entity(
+        "IfcGeometricRepresentationSubContext",
+        ContextIdentifier="Body",
+        ContextType="Model",
+        ParentContext=ctx,
+        TargetView="MODEL_VIEW",
+    )
+
+    proj = f.create_entity(
+        "IfcProject",
+        GlobalId=_new_ifc_guid(ifcopenshell),
+        Name=str(project_name),
+        RepresentationContexts=[ctx],
+        UnitsInContext=unit_assignment,
+    )
+
+    site_lp = _create_ifc_local_placement(f, None, (0.0, 0.0, 0.0))
+    site = f.create_entity(
+        "IfcSite",
+        GlobalId=_new_ifc_guid(ifcopenshell),
+        Name=str(site_name),
+        ObjectPlacement=site_lp,
+        CompositionType="ELEMENT",
+    )
+
+    bldg_lp = _create_ifc_local_placement(f, site_lp, (0.0, 0.0, 0.0))
+    bldg = f.create_entity(
+        "IfcBuilding",
+        GlobalId=_new_ifc_guid(ifcopenshell),
+        Name=str(building_name),
+        ObjectPlacement=bldg_lp,
+        CompositionType="ELEMENT",
+    )
+
+    storey_lp = _create_ifc_local_placement(f, bldg_lp, (0.0, 0.0, 0.0))
+    storey = f.create_entity(
+        "IfcBuildingStorey",
+        GlobalId=_new_ifc_guid(ifcopenshell),
+        Name=str(storey_name),
+        ObjectPlacement=storey_lp,
+        CompositionType="ELEMENT",
+        Elevation=0.0,
+    )
+
+    f.create_entity(
+        "IfcRelAggregations",
+        GlobalId=_new_ifc_guid(ifcopenshell),
+        Name="ProjectToSite",
+        RelatingObject=proj,
+        RelatedObjects=[site],
+    )
+    f.create_entity(
+        "IfcRelAggregations",
+        GlobalId=_new_ifc_guid(ifcopenshell),
+        Name="SiteToBuilding",
+        RelatingObject=site,
+        RelatedObjects=[bldg],
+    )
+    f.create_entity(
+        "IfcRelAggregations",
+        GlobalId=_new_ifc_guid(ifcopenshell),
+        Name="BuildingToStorey",
+        RelatingObject=bldg,
+        RelatedObjects=[storey],
+    )
+
+    return {
+        "model": f,
+        "project": proj,
+        "context": ctx,
+        "body_context": body_ctx,
+        "site": site,
+        "building": bldg,
+        "storey": storey,
+    }
+
+
+def _wrap_ifc_property_value(f: Any, val: Any) -> Any:
+    if val is None or hasattr(val, "is_a"):
+        return val
+    if isinstance(val, bool):
+        return f.create_entity("IfcBoolean", bool(val))
+    if isinstance(val, int):
+        return f.create_entity("IfcInteger", int(val))
+    if isinstance(val, float):
+        return f.create_entity("IfcReal", _ensure_finite("pset_float", val))
+    s_val = str(val)
+    if len(s_val) > 255:
+        return f.create_entity("IfcText", s_val)
+    return f.create_entity("IfcLabel", s_val)
+
+
+def add_ifc_extruded_box(
+    bundle_or_model: Any,
+    body_context: Any = None,
+    spatial_container: Any = None,
+    *,
+    ifc_class: str = "IfcBuildingElementProxy",
+    name: str = "Element",
+    min_xyz: Sequence[float] = (0.0, 0.0, 0.0),
+    size_xyz: Sequence[float] = (10.0, 10.0, 4.0),
+    pset_name: str | None = None,
+    pset_props: dict[str, Any] | None = None,
+) -> Any:
+    """Create an axis-aligned 3D extruded solid with exact corner AABB ``[min_xyz, min_xyz + size_xyz]``.
+
+    Uses ``IfcArbitraryClosedProfileDef`` with 2D ``IfcPolyline``
+    ``(0,0)->(dx,0)->(dx,dy)->(0,dy)->(0,0)`` extruded along ``+Z`` by ``dz``
+    and placed at ``min_xyz`` (compensating for any parent container offset),
+    preventing center-vs-corner off-by-``dx/2`` placement errors.
+    """
+    try:
+        import ifcopenshell as _ifc_mod  # type: ignore
+    except ImportError:
+        _ifc_mod = None
+
+    if isinstance(bundle_or_model, dict):
+        f = bundle_or_model["model"]
+        if body_context is None:
+            body_context = bundle_or_model.get("body_context") or bundle_or_model.get("context")
+        if spatial_container is None:
+            spatial_container = (
+                bundle_or_model.get("storey")
+                or bundle_or_model.get("building")
+                or bundle_or_model.get("site")
+            )
+    else:
+        f = bundle_or_model
+
+    if body_context is None:
+        raise ValueError("body_context must be provided (or present in bundle_or_model)")
+    if len(min_xyz) != 3:
+        raise ValueError(f"min_xyz must have length 3, got {min_xyz!r}")
+    if len(size_xyz) != 3:
+        raise ValueError(f"size_xyz must have length 3, got {size_xyz!r}")
+
+    mx = _ensure_finite("min_xyz[0]", min_xyz[0])
+    my = _ensure_finite("min_xyz[1]", min_xyz[1])
+    mz = _ensure_finite("min_xyz[2]", min_xyz[2])
+    dx = assert_positive_finite("size_xyz[0]", size_xyz[0], allow_zero=False)
+    dy = assert_positive_finite("size_xyz[1]", size_xyz[1], allow_zero=False)
+    dz = assert_positive_finite("size_xyz[2]", size_xyz[2], allow_zero=False)
+
+    parent_lp = (
+        getattr(spatial_container, "ObjectPlacement", None)
+        if spatial_container is not None
+        else None
+    )
+    px, py, pz = _accumulated_placement_xyz(parent_lp)
+    elem_lp = _create_ifc_local_placement(f, parent_lp, (mx - px, my - py, mz - pz))
+
+    p0 = f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0))
+    p1 = f.create_entity("IfcCartesianPoint", Coordinates=(dx, 0.0))
+    p2 = f.create_entity("IfcCartesianPoint", Coordinates=(dx, dy))
+    p3 = f.create_entity("IfcCartesianPoint", Coordinates=(0.0, dy))
+    polyline = f.create_entity("IfcPolyline", Points=[p0, p1, p2, p3, p0])
+    profile = f.create_entity(
+        "IfcArbitraryClosedProfileDef",
+        ProfileType="AREA",
+        ProfileName=f"{name}_Profile",
+        OuterCurve=polyline,
+    )
+
+    solid_origin = f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0))
+    solid_z = f.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0))
+    solid_x = f.create_entity("IfcDirection", DirectionRatios=(1.0, 0.0, 0.0))
+    solid_pos = f.create_entity(
+        "IfcAxis2Placement3D",
+        Location=solid_origin,
+        Axis=solid_z,
+        RefDirection=solid_x,
+    )
+    extrude_dir = f.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0))
+    solid = f.create_entity(
+        "IfcExtrudedAreaSolid",
+        SweptArea=profile,
+        Position=solid_pos,
+        ExtrudedDirection=extrude_dir,
+        Depth=dz,
+    )
+
+    shape_rep = f.create_entity(
+        "IfcShapeRepresentation",
+        ContextOfItems=body_context,
+        RepresentationIdentifier="Body",
+        RepresentationType="SweptSolid",
+        Items=[solid],
+    )
+    prod_shape = f.create_entity(
+        "IfcProductDefinitionShape",
+        Representations=[shape_rep],
+    )
+
+    spatial_classes = {"IfcSite", "IfcBuilding", "IfcBuildingStorey", "IfcSpace"}
+    entity_kwargs: dict[str, Any] = {
+        "GlobalId": _new_ifc_guid(_ifc_mod),
+        "Name": str(name),
+        "ObjectPlacement": elem_lp,
+        "Representation": prod_shape,
+    }
+    if ifc_class in spatial_classes:
+        entity_kwargs["CompositionType"] = "ELEMENT"
+
+    elem = f.create_entity(ifc_class, **entity_kwargs)
+
+    if spatial_container is not None:
+        if ifc_class in spatial_classes:
+            existing_agg = None
+            for rel in f.by_type("IfcRelAggregations"):
+                if getattr(rel, "RelatingObject", None) == spatial_container:
+                    existing_agg = rel
+                    break
+            if existing_agg is not None:
+                existing_agg.RelatedObjects = list(existing_agg.RelatedObjects) + [elem]
+            else:
+                f.create_entity(
+                    "IfcRelAggregations",
+                    GlobalId=_new_ifc_guid(_ifc_mod),
+                    Name="SpatialAggregation",
+                    RelatingObject=spatial_container,
+                    RelatedObjects=[elem],
+                )
+        else:
+            existing_cont = None
+            for rel in f.by_type("IfcRelContainedInSpatialStructure"):
+                if getattr(rel, "RelatingStructure", None) == spatial_container:
+                    existing_cont = rel
+                    break
+            if existing_cont is not None:
+                existing_cont.RelatedElements = list(existing_cont.RelatedElements) + [elem]
+            else:
+                f.create_entity(
+                    "IfcRelContainedInSpatialStructure",
+                    GlobalId=_new_ifc_guid(_ifc_mod),
+                    Name="PhysicalContainment",
+                    RelatingStructure=spatial_container,
+                    RelatedElements=[elem],
+                )
+
+    if pset_name or pset_props:
+        eff_pset_name = str(pset_name or "Pset_ElementCustom")
+        prop_entities = [
+            f.create_entity(
+                "IfcPropertySingleValue",
+                Name=str(pk),
+                NominalValue=_wrap_ifc_property_value(f, pv),
+            )
+            for pk, pv in (pset_props or {}).items()
+        ]
+        pset = f.create_entity(
+            "IfcPropertySet",
+            GlobalId=_new_ifc_guid(_ifc_mod),
+            Name=eff_pset_name,
+            HasProperties=prop_entities,
+        )
+        f.create_entity(
+            "IfcRelDefinesByProperties",
+            GlobalId=_new_ifc_guid(_ifc_mod),
+            Name=f"{eff_pset_name}_Rel",
+            RelatedObjects=[elem],
+            RelatingPropertyDefinition=pset,
+        )
+
+    return elem
+
+
+def verify_boxes_setbacks_and_clashes(
+    boxes: Sequence[dict[str, Any]],
+    *,
+    boundary_min_xy: Sequence[float] | None = None,
+    boundary_max_xy: Sequence[float] | None = None,
+    min_setback: float = 0.0,
+    min_separation: float = 0.0,
+    tol: float = 1e-6,
+) -> dict[str, Any]:
+    """Pure-Python 2D XY setback, 2D minimum separation, and 3D AABB clash verifier.
+
+    Each item in ``boxes`` provides ``"name"``, ``"min_xyz": (x0, y0, z0)``, and
+    either ``"max_xyz": (x1, y1, z1)`` or ``"size_xyz": (dx, dy, dz)``.
+    """
+    setback_req = assert_positive_finite("min_setback", min_setback, allow_zero=True)
+    sep_req = assert_positive_finite("min_separation", min_separation, allow_zero=True)
+    eps = assert_positive_finite("tol", tol, allow_zero=True)
+
+    bmin_xy: tuple[float, float] | None = None
+    bmax_xy: tuple[float, float] | None = None
+    if boundary_min_xy is not None:
+        if len(boundary_min_xy) < 2:
+            raise ValueError("boundary_min_xy must have at least 2 elements")
+        bmin_xy = (
+            _ensure_finite("boundary_min_xy[0]", boundary_min_xy[0]),
+            _ensure_finite("boundary_min_xy[1]", boundary_min_xy[1]),
+        )
+    if boundary_max_xy is not None:
+        if len(boundary_max_xy) < 2:
+            raise ValueError("boundary_max_xy must have at least 2 elements")
+        bmax_xy = (
+            _ensure_finite("boundary_max_xy[0]", boundary_max_xy[0]),
+            _ensure_finite("boundary_max_xy[1]", boundary_max_xy[1]),
+        )
+
+    parsed_boxes: list[dict[str, Any]] = []
+    for idx, b in enumerate(boxes):
+        bname = str(b.get("name") or f"box_{idx + 1}")
+        mn_raw = b["min_xyz"]
+        if len(mn_raw) != 3:
+            raise ValueError(f"Box {bname!r} min_xyz must have length 3")
+        x0 = _ensure_finite(f"{bname}.min_x", mn_raw[0])
+        y0 = _ensure_finite(f"{bname}.min_y", mn_raw[1])
+        z0 = _ensure_finite(f"{bname}.min_z", mn_raw[2])
+
+        if "max_xyz" in b and b["max_xyz"] is not None:
+            mx_raw = b["max_xyz"]
+            if len(mx_raw) != 3:
+                raise ValueError(f"Box {bname!r} max_xyz must have length 3")
+            x1 = _ensure_finite(f"{bname}.max_x", mx_raw[0])
+            y1 = _ensure_finite(f"{bname}.max_y", mx_raw[1])
+            z1 = _ensure_finite(f"{bname}.max_z", mx_raw[2])
+            if x1 < x0 - eps or y1 < y0 - eps or z1 < z0 - eps:
+                raise ValueError(f"Box {bname!r} has max_xyz < min_xyz")
+        elif "size_xyz" in b and b["size_xyz"] is not None:
+            sz_raw = b["size_xyz"]
+            if len(sz_raw) != 3:
+                raise ValueError(f"Box {bname!r} size_xyz must have length 3")
+            x1 = x0 + assert_positive_finite(f"{bname}.dx", sz_raw[0], allow_zero=True)
+            y1 = y0 + assert_positive_finite(f"{bname}.dy", sz_raw[1], allow_zero=True)
+            z1 = z0 + assert_positive_finite(f"{bname}.dz", sz_raw[2], allow_zero=True)
+        else:
+            raise ValueError(f"Box {bname!r} must specify either 'max_xyz' or 'size_xyz'")
+
+        parsed_boxes.append({"name": bname, "min": (x0, y0, z0), "max": (x1, y1, z1)})
+
+    setback_violations: list[dict[str, Any]] = []
+    separation_violations: list[dict[str, Any]] = []
+    clashes_3d: list[dict[str, Any]] = []
+    margins: list[float] = []
+
+    for pb in parsed_boxes:
+        x0, y0, _ = pb["min"]
+        x1, y1, _ = pb["max"]
+        bname = pb["name"]
+        if bmin_xy is not None:
+            bx0, by0 = bmin_xy
+            for edge, clear in (("min_x", x0 - bx0), ("min_y", y0 - by0)):
+                m = clear - setback_req
+                margins.append(m)
+                if clear < setback_req - eps:
+                    setback_violations.append(
+                        {
+                            "name": bname,
+                            "edge": edge,
+                            "clearance": clear,
+                            "required_setback": setback_req,
+                            "deficit": setback_req - clear,
+                        }
+                    )
+        if bmax_xy is not None:
+            bx1, by1 = bmax_xy
+            for edge, clear in (("max_x", bx1 - x1), ("max_y", by1 - y1)):
+                m = clear - setback_req
+                margins.append(m)
+                if clear < setback_req - eps:
+                    setback_violations.append(
+                        {
+                            "name": bname,
+                            "edge": edge,
+                            "clearance": clear,
+                            "required_setback": setback_req,
+                            "deficit": setback_req - clear,
+                        }
+                    )
+
+    n_boxes = len(parsed_boxes)
+    for i in range(n_boxes):
+        a = parsed_boxes[i]
+        ax0, ay0, az0 = a["min"]
+        ax1, ay1, az1 = a["max"]
+        for j in range(i + 1, n_boxes):
+            b = parsed_boxes[j]
+            bx0, by0, bz0 = b["min"]
+            bx1, by1, bz1 = b["max"]
+
+            ox = min(ax1, bx1) - max(ax0, bx0)
+            oy = min(ay1, by1) - max(ay0, by0)
+            oz = min(az1, bz1) - max(az0, bz0)
+
+            gap_x = max(0.0, max(ax0 - bx1, bx0 - ax1))
+            gap_y = max(0.0, max(ay0 - by1, by0 - ay1))
+            gap_z = max(0.0, max(az0 - bz1, bz0 - az1))
+
+            if ox > eps and oy > eps and oz > eps:
+                penetration = min(ox, oy, oz)
+                margins.append(-penetration)
+                clashes_3d.append(
+                    {
+                        "box_a": a["name"],
+                        "box_b": b["name"],
+                        "overlap_xyz": (ox, oy, oz),
+                        "overlap_volume": ox * oy * oz,
+                    }
+                )
+            elif sep_req == 0.0:
+                margins.append(math.sqrt(gap_x * gap_x + gap_y * gap_y + gap_z * gap_z))
+
+            if sep_req > 0.0:
+                if ox > eps and oy > eps:
+                    dist_xy = -min(ox, oy)
+                else:
+                    dist_xy = math.hypot(gap_x, gap_y)
+                margins.append(dist_xy - sep_req)
+                if dist_xy < sep_req - eps:
+                    separation_violations.append(
+                        {
+                            "box_a": a["name"],
+                            "box_b": b["name"],
+                            "distance_xy": dist_xy,
+                            "required_separation": sep_req,
+                            "deficit": sep_req - dist_xy,
+                        }
+                    )
+
+    feasible = (
+        len(setback_violations) == 0
+        and len(separation_violations) == 0
+        and len(clashes_3d) == 0
+    )
+    min_margin = float(min(margins)) if margins else 0.0
+    return {
+        "feasible": feasible,
+        "min_margin": min_margin,
+        "setback_violations": setback_violations,
+        "separation_violations": separation_violations,
+        "clashes_3d": clashes_3d,
+    }
+
+
 ENG_TOOLKIT_SOURCE: str = (
     Path(__file__).read_text(encoding="utf-8") if "__file__" in globals() else ""
 )
@@ -1815,6 +2775,7 @@ __all__ = [
     "aabb_intersects",
     "ac_voltage_drop_pct",
     "ac_voltage_drop_volts",
+    "add_ifc_extruded_box",
     "asce7_seismic_diaphragm_fpx",
     "assert_positive_finite",
     "beam_deflection_simply_supported_in",
@@ -1823,7 +2784,9 @@ __all__ = [
     "check_span_deflection_limit",
     "compute_nist135_lcc",
     "cooling_tower_balance",
+    "create_ifc4_project_skeleton",
     "cumulative_voltage_drop_pct",
+    "enforce_lv_schedule_g1_compliance",
     "extract_ifc_world_aabbs",
     "f_to_c",
     "fds_characteristic_fire_diameter",
@@ -1834,6 +2797,7 @@ __all__ = [
     "pipe_velocity_fps",
     "probe_available_libraries",
     "recalculate_xlsx_via_soffice",
+    "required_weir_head",
     "reynolds_number",
     "sdi_flexibility_factor_from_g_prime",
     "solve_discrete_catalog_milp",
@@ -1843,4 +2807,6 @@ __all__ = [
     "terzaghi_1d_consolidation_settlement_in",
     "upv_factor",
     "upv_star_factor",
+    "verify_boxes_setbacks_and_clashes",
+    "verify_diaphragm_equilibrium_and_load_factors",
 ]

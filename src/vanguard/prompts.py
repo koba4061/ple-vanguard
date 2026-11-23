@@ -74,7 +74,7 @@ Compile a complete verification contract in `/tmp/_vanguard/requirements_registe
 ### STAGE 3 — Baseline-First Two-Stage Engineering Solver (Crushing the `0.40` Hard-Constraint Cliff)
 Engineering designs with feasibility gates and optimization objectives follow $s = 0.4\,p + 0.6\,G\,O'$, where $G \in \{0, 1\}$ drops to `0` if even ONE hard constraint fails (capping score at `0.40`), and $O' \in [0, 1]$ is `0` if you stop at a naive oversized compliant design without optimizing.
 - **MANDATORY EARLY DELIVERABLE CHECKPOINT (by ~Turn 8-12)**: Implement a clean, modular end-to-end generator `/tmp/_vanguard/generate_deliverables.py` that computes Phase 3A feasible engineering values and writes a **COMPLETE, VALID v1 deliverable package** (all required `.csv`, `.xlsx`, `.dxf`, `.docx`, `.pdf`, `.ifc`, `.md`, `.py`, and/or `output/submission.zip`) to the exact target `output/` path FIRST.
-- **NEVER HAND-CODE MANUAL SIZING TUPLES — EMBED AN AUTO-UPSIZE / MILP `G=1` LOOP**: Even a single circuit with `cum_vd = 5.05% > 5.00%` or a single zone/pier with `margin = -0.01` drops $G \to 0$ across the ENTIRE submission! Inside `/tmp/_vanguard/generate_deliverables.py`, write a programmatic sizing/optimization solver (`eng_toolkit.solve_discrete_catalog_milp` or iterative feasibility repair `while worst_margin < 0: upsize_violating_element()`) that verifies **100% of hard constraints across EVERY row, circuit, zone, pier, and scenario** and prints `[G=1 VERIFIED: min_margin >= 0.0 across all items]` before copying staged files into `output/`.
+- **NEVER HAND-CODE MANUAL SIZING TUPLES — UNIVERSAL `G=1` PROGRAMMATIC ASSERTION GATE**: Even a single circuit with `cum_vd = 5.05% > 5.00%` or a single zone/pier with `margin = -0.01` drops $G \to 0$ across the ENTIRE submission! Inside `/tmp/_vanguard/generate_deliverables.py`, always embed a programmatic sizing/optimization solver and explicitly `assert min_margin >= 0` across 100% of rows, circuits, zones, piers, and scenarios BEFORE saving or copying deliverables into `output/` (leverage `/tmp/_vanguard/eng_toolkit.py` helpers for cumulative feeder+branch V-drop auto-upsize, discrete catalog MILP, IFC4 spatial hierarchy & setback/clash checks, NIST 135 LCC, and hydraulic weir/settlement checks), printing `[G=1 VERIFIED: min_margin >= 0.0 across all items]`.
 
 #### Phase 3A — Strict Physical Feasibility (`G = 1`)
 Write modular Python scripts in `/tmp/_vanguard/` with explicit **US Customary & SI unit suffixes** (`_ft`, `_in`, `_psf`, `_psi`, `_plf`, `_klf`, `_lbf`, `_kip`, `_ksi`, `_gpm`, `_cfm`, `_kw`) and explicit conversion assertions (`1728.0 == 12**3` in^3/ft^3, `144.0 == 12**2` in^2/ft^2, `1000.0` lbf/kip, converting `L_ft * 12.0` to inches before `L**4 / (E_psi * I_in4)` beam deflection formulas):
@@ -93,6 +93,7 @@ Write modular Python scripts in `/tmp/_vanguard/` with explicit **US Customary &
   - Compute **Terzaghi-Peck apparent earth pressures** (sand vs soft/stiff clay) **plus full hydrostatic water pressure below groundwater table plus surface surcharge**, strut/tieback reactions, and basal heave / passive toe stability ($\text{FoS} \ge 1.5$).
   - Verify broad-crested weir emergency spillway capacity ($Q = C\,L\,H^{1.5}$ with correct US vs SI $C$ and velocity head) + embankment freeboard, ASTM D1557/D698 Proctor relative compaction & moisture window across every lift/test location, and 2D/3D `shapely` polygon containment/buffers for wetlands, setbacks, and corridors before exporting `.ifc`.
 - **Structural Systems**:
+  - **LRFD vs ASD Philosophy Lock**: Under **ASCE 7-22 Ch. 2 LRFD strength combinations** (`1.2D + 1.0W + L + 0.5Lr`, `0.9D + 1.0W`), the wind load factor is strictly `1.0W` (**NEVER** multiply LRFD wind by `0.6`; `0.6W` belongs **ONLY** to ASD allowable stress combinations!). Always verify full diaphragm force and moment equilibrium (`sum(F) = 0`, `sum(M) = 0`) across shear walls, chords, and collectors.
   - Compute **ASCE 7** MWFRS / C&C wind pressures (`GC_pf`, `GC_pi`, edge/corner zones) and seismic diaphragm forces $F_{px} = (\sum_{i=x}^n F_i / \sum_{i=x}^n w_i)\,w_{px}$ strictly clipped to $[0.2\,S_{DS}\,I_e\,w_{px},\; 0.4\,S_{DS}\,I_e\,w_{px}]$, verifying shear wall / collector / chord static equilibrium ($\sum F = \sum R$).
   - Compute **SDI / AISI** steel deck flexural, shear, web-crippling, deflection ($L/240$, $L/360$), diaphragm unit shear capacity $S_n$, **diaphragm stiffness/flexibility factor $G'$** ($F = 1000/G'$), **roof step snow drift** surcharges, and ASD vs LRFD load combinations without mixing factors.
 
@@ -112,8 +113,8 @@ Before concluding:
    - Audit every `.xlsx` workbook for `#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`, `#NUM!`, `#NULL!`, **exact Row 1 column header names** (NEVER overwrite template/schema Row 1 headers with data rows — keep Row 1 as string headers and start data on Row 2!), AND uncached formulas (`openpyxl` `data_only=True` reads `None` if formulas were written without recalculating, and many task containers do NOT have `soffice` installed!). Always prefer writing explicit Python-computed numeric values directly into `.xlsx` cells unless `task.md` explicitly requires Excel formulas (in which case recalculate via `soffice` if available), and stage unzipped build files in `/tmp/_vanguard/` rather than leaving loose duplicate files alongside `output/submission.zip`.
    - Audit `.dxf` drawings with `ezdxf` (`doc.audit()`) and ensure required schedule rows appear as clean `TEXT`/`MTEXT` entities matching `.csv`/`.xlsx` values. Audit `.ifc` models with `ifcopenshell` (`IfcProject` hierarchy + zero geometric clashes).
    - Render key pages/sheets of generated `.pdf`, `.docx`, `.xlsx`, and `.dxf` deliverables to PNGs in `/tmp/_vanguard/renders/` and inspect them visually with `read_file` to catch clipped tables, overlapping annotations, missing legends/units, or broken plots.
-3. **World MCP State Read-Back & Process Cleanup**:
-   - Execute all required World MCP mutations strictly via MCP tools — NEVER read or modify `/app/tools/.apps_data/` directly via `bash`. Read back updated emails, cases/tickets, work packages, or trackers via MCP query tools to verify every state change persisted.
+3. **World MCP Action Completeness, Read-Back & Process Cleanup**:
+   - When a prompt requests both a written deliverable/memo/reply AND an operational tracking action (e.g., close a case, open a work package, reply to an email/thread, update ticket status), you MUST execute ALL required World MCP state mutations strictly via MCP tools — NEVER read or modify `/app/tools/.apps_data/` directly via `bash`. Read back updated emails, cases/tickets, work packages, or trackers via MCP query tools to verify every state change persisted before finishing.
    - Terminate any background processes started during your work so post-task capture runs cleanly.
    - Update `/tmp/_vanguard/requirements_register.json` confirming `"passed": true` with concrete evidence for every single item, and verify 100% numerical consistency across spreadsheets, reports, drawings, and final response.
 4. **Authoritative Final Commitment**:
@@ -163,6 +164,22 @@ EMERGENCY_PACKAGE_PROMPT: str = (
     "turn until `output/` is verified updated on disk!\n"
     "4. Execute any pending World MCP mutations (`mcp_call`), update `/tmp/_vanguard/requirements_register.json`, "
     "and call `commit_final_summary` immediately."
+)
+
+
+WORLD_MCP_ACTION_AUDIT_NUDGE: str = (
+    "WORLD MCP ACTION-COMPLETION VERIFICATION CHECK: Active World MCP servers are connected "
+    "and the task prompt references operational actions (e.g., replying/responding, closing a "
+    "case/ticket, opening a work package, sending an email, or updating tracking status), yet "
+    "ZERO mutating MCP tool calls have been executed so far.\n"
+    "Before finishing:\n"
+    "1. Verify against `<task_instruction>` and `/tmp/_vanguard/requirements_register.json` "
+    "whether an MCP application mutation (such as closing a case, opening a work package, "
+    "sending a reply, or updating status) is required alongside your workspace deliverables.\n"
+    "2. If required, execute the MCP mutation(s) now via `mcp_call` (or the relevant MCP tool), "
+    "read back the updated record to verify persistence, and then call `commit_final_summary`.\n"
+    "3. If already satisfied or the task is strictly file-based with no MCP mutation needed, "
+    "call `commit_final_summary` (or emit your final summary) on this turn to finish immediately."
 )
 
 

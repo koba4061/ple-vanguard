@@ -103,9 +103,11 @@ class AuditReport:
 
 
 # === BEGIN_STANDALONE_AUDIT_ENGINE ===
+import ast as _ast
 import hashlib as _hashlib
 import io as _io
 import json as _json
+import math as _math
 import os as _os
 from pathlib import Path as _Path
 import posixpath as _posixpath
@@ -133,6 +135,7 @@ _XLSX_ERROR_TOKENS = (
     "#NUM!",
     "#NULL!",
 )
+_XLSX_NAN_INF_STRINGS = frozenset({"nan", "inf", "-inf", "+inf"})
 _SKIP_DIR_NAMES = {
     ".git",
     "__pycache__",
@@ -388,6 +391,16 @@ def _scan_xlsx_ooxml_stdlib(xlsx_source: str | bytes, display_name: str) -> tupl
                                     )
                                     val_error_hit = True
                                     break
+                            if not val_error_hit and resolved_val.strip().lower() in _XLSX_NAN_INF_STRINGS:
+                                errors.append(
+                                    f"{display_name}!{sh_name}!{coord}: invalid NaN/Inf cell value {resolved_val!r}"
+                                )
+                                val_error_hit = True
+                        elif isinstance(typed_val, float) and not _math.isfinite(typed_val):
+                            errors.append(
+                                f"{display_name}!{sh_name}!{coord}: invalid NaN/Inf numeric cell value {typed_val!r}"
+                            )
+                            val_error_hit = True
                         if c_type == "e" and not val_error_hit:
                             errors.append(
                                 f"{display_name}!{sh_name}!{coord}: Excel error cell {resolved_val!r}"
@@ -443,6 +456,7 @@ def _scan_xlsx_openpyxl_or_fallback(path: str, display_name: str) -> tuple[list[
                     v_val = cell_v.value
                     row_vals_v.append(v_val)
 
+                    nan_inf_hit = False
                     if isinstance(f_val, str):
                         for tok in _XLSX_ERROR_TOKENS:
                             if tok in f_val:
@@ -450,14 +464,35 @@ def _scan_xlsx_openpyxl_or_fallback(path: str, display_name: str) -> tuple[list[
                                     f"{display_name}!{sh_name}!{coord}: formula/text error {f_val!r}"
                                 )
                                 break
+                        if not f_val.lstrip().startswith("=") and f_val.strip().lower() in _XLSX_NAN_INF_STRINGS:
+                            errors.append(
+                                f"{display_name}!{sh_name}!{coord}: invalid NaN/Inf cell value {f_val!r}"
+                            )
+                            nan_inf_hit = True
+                    elif isinstance(f_val, float) and not _math.isfinite(f_val):
+                        errors.append(
+                            f"{display_name}!{sh_name}!{coord}: invalid NaN/Inf numeric cell value {f_val!r}"
+                        )
+                        nan_inf_hit = True
 
                     if isinstance(v_val, str):
+                        err_hit = False
                         for tok in _XLSX_ERROR_TOKENS:
                             if v_val.strip() == tok or ( getattr(cell_v, "data_type", "") == "e" and tok in v_val ):
                                 errors.append(
                                     f"{display_name}!{sh_name}!{coord}: cached error value {v_val!r}"
                                 )
+                                err_hit = True
                                 break
+                        if not err_hit and not nan_inf_hit and v_val.strip().lower() in _XLSX_NAN_INF_STRINGS:
+                            errors.append(
+                                f"{display_name}!{sh_name}!{coord}: invalid NaN/Inf cell value {v_val!r}"
+                            )
+                            nan_inf_hit = True
+                    elif isinstance(v_val, float) and not _math.isfinite(v_val) and not nan_inf_hit:
+                        errors.append(
+                            f"{display_name}!{sh_name}!{coord}: invalid NaN/Inf numeric cell value {v_val!r}"
+                        )
                     elif getattr(cell_v, "data_type", "") == "e":
                         errors.append(
                             f"{display_name}!{sh_name}!{coord}: Excel error cell ({v_val!r})"
@@ -618,6 +653,26 @@ def _audit_dxf_file(path: str, renders_dir: str, render_visuals: bool) -> tuple[
     return crit, warns, cad_issues, pngs
 
 
+def _audit_python_file(path: str, display_name: str | None = None) -> list[str]:
+    """Verify Python syntax of a modified/created .py deliverable via ast.parse."""
+    label = display_name or path
+    try:
+        with open(path, "rb") as f:
+            src_bytes = f.read()
+        _ast.parse(src_bytes, filename=label)
+        return []
+    except SyntaxError as exc:
+        lineno = exc.lineno or "?"
+        col = exc.offset or "?"
+        return [
+            f"Python SyntaxError in deliverable {label} (line {lineno}, col {col}): {exc.msg}"
+        ]
+    except (UnicodeDecodeError, ValueError) as exc:
+        return [f"Python source/syntax error in deliverable {label}: {exc}"]
+    except OSError as exc:
+        return [f"Unreadable Python deliverable {label}: {exc}"]
+
+
 def _audit_ifc_file(path: str) -> tuple[list[str], list[str], list[str]]:
     """Return (critical_errors, warnings, cad_bim_issues) for an .ifc file."""
     crit: list[str] = []
@@ -651,21 +706,31 @@ def _audit_ifc_file(path: str) -> tuple[list[str], list[str], list[str]]:
             cad_issues.append(msg)
             crit.append(msg)
 
-        spatial = (
-            ifc.by_type("IfcSite")
-            + ifc.by_type("IfcBuilding")
-            + ifc.by_type("IfcBuildingStorey")
-            + ifc.by_type("IfcSpace")
-        )
-        products = ifc.by_type("IfcProduct")
-        if not spatial:
-            msg = f"IFC file {path} contains zero spatial structure elements (IfcSite/IfcBuilding/IfcBuildingStorey/IfcSpace)."
+        sites_or_bldgs = list(ifc.by_type("IfcSite")) + list(ifc.by_type("IfcBuilding"))
+        if not sites_or_bldgs:
+            msg = f"IFC file {path} contains neither IfcSite nor IfcBuilding spatial root."
             cad_issues.append(msg)
             crit.append(msg)
-        if not products:
-            w_msg = f"IFC file {path} contains zero IfcProduct elements."
-            cad_issues.append(w_msg)
-            warns.append(w_msg)
+
+        products = list(ifc.by_type("IfcProduct"))
+        if len(products) < 2:
+            p_msg = (
+                f"IFC file {path} contains fewer than 2 IfcProduct elements "
+                f"(found {len(products)}; empty or incomplete IFC deliverable)."
+            )
+            cad_issues.append(p_msg)
+            crit.append(p_msg)
+
+        represented_products = [
+            p for p in products if getattr(p, "Representation", None) is not None
+        ]
+        if not represented_products:
+            r_msg = (
+                f"IFC file {path} contains zero IfcProduct elements with a 3D Representation "
+                "(skeleton-only IFC written without physical geometry)."
+            )
+            cad_issues.append(r_msg)
+            crit.append(r_msg)
 
         if products:
             try:
@@ -865,6 +930,23 @@ def _audit_zip_archive(path: str, recalc_dir: str) -> tuple[list[str], list[str]
                         f"Unreadable LibreOffice format {ext!r} inside {path} ({norm_m}): "
                         "graders cannot extract text from .odt/.ods/.odp; convert to .docx/.xlsx/.pdf."
                     )
+
+                if not m.endswith("/") and ext == ".py":
+                    info = zf.getinfo(m)
+                    if info.file_size <= 10 * 1024 * 1024:
+                        try:
+                            _ast.parse(zf.read(m), filename=f"{path}::{m}")
+                        except SyntaxError as py_exc:
+                            lineno = py_exc.lineno or "?"
+                            col = py_exc.offset or "?"
+                            crit.append(
+                                f"Python SyntaxError in deliverable {path}::{m} "
+                                f"(line {lineno}, col {col}): {py_exc.msg}"
+                            )
+                        except (UnicodeDecodeError, ValueError) as py_exc:
+                            crit.append(
+                                f"Python source/syntax error in deliverable {path}::{m}: {py_exc}"
+                            )
 
                 if not m.endswith("/") and ext == ".xlsx":
                     info = zf.getinfo(m)
@@ -1376,6 +1458,8 @@ def _run_audit_engine(
                         critical_errors.extend(w_crit)
                         warnings.extend(w_warn)
                         rendered_pngs.extend(w_pngs)
+                    elif ext == ".py":
+                        critical_errors.extend(_audit_python_file(full_f))
 
                 files_meta.append(file_record)
 

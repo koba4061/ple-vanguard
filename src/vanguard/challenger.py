@@ -482,6 +482,9 @@ def _format_tool_output_for_message(raw_out: Any) -> str | list[dict[str, Any]]:
     return str(raw_out)
 
 
+DEFAULT_CHALLENGER_MAX_TURNS: int = 4
+
+
 class VeriHarnessChallenger:
     """Fresh-Context Consensus Challenger & Targeted Recompute Verifier."""
 
@@ -491,7 +494,7 @@ class VeriHarnessChallenger:
         tool_runner_fn: Callable[[str, dict[str, Any]], Any] | None = None,
         *,
         min_time_left_sec: float = 420.0,
-        max_turns: int = 6,
+        max_turns: int = DEFAULT_CHALLENGER_MAX_TURNS,
         include_mcp_tools: bool = True,
     ) -> None:
         self.complete_fn = complete_fn
@@ -517,39 +520,54 @@ class VeriHarnessChallenger:
         tools: list[dict[str, Any]] | None,
         tool_choice: str | None,
         deadline_sec: float | None,
+        reasoning_effort: str | None = None,
     ) -> Any:
         # Pass a shallow list copy so callers/mocks inspecting captured turn snapshots see immutable turns,
         # and ALWAYS set enable_cache=False to keep Challenger ephemeral and isolated.
         msg_snapshot = list(messages)
+        base_kwargs: dict[str, Any] = {
+            "messages": msg_snapshot,
+            "tools": tools,
+            "tool_choice": tool_choice,
+            "enable_cache": False,
+            "deadline_sec": deadline_sec,
+        }
         try:
             sig = inspect.signature(complete_fn)
             params = list(sig.parameters.values())
+            param_names = {
+                p.name
+                for p in params
+                if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+            }
             has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
             has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in params)
-            if has_varkw:
-                res = complete_fn(
-                    messages=msg_snapshot,
-                    tools=tools,
-                    tool_choice=tool_choice,
-                    enable_cache=False,
-                    deadline_sec=deadline_sec,
+            if has_varkw or "reasoning_effort" in param_names:
+                call_kwargs = (
+                    dict(base_kwargs)
+                    if has_varkw
+                    else {k: v for k, v in base_kwargs.items() if k in param_names}
                 )
+                if reasoning_effort is not None:
+                    call_kwargs["reasoning_effort"] = reasoning_effort
+                try:
+                    res = complete_fn(**call_kwargs)
+                except TypeError:
+                    if "reasoning_effort" in call_kwargs:
+                        call_kwargs.pop("reasoning_effort", None)
+                        res = complete_fn(**call_kwargs)
+                    else:
+                        raise
+            elif "extra_kwargs" in param_names:
+                call_kwargs = {k: v for k, v in base_kwargs.items() if k in param_names}
+                if reasoning_effort is not None:
+                    call_kwargs["extra_kwargs"] = {"reasoning_effort": reasoning_effort}
+                res = complete_fn(**call_kwargs)
             elif has_varargs or len(params) == 5:
                 res = complete_fn(msg_snapshot, tools, tool_choice, False, deadline_sec)
             else:
-                kwargs: dict[str, Any] = {}
-                for p in params:
-                    if p.name == "messages":
-                        kwargs["messages"] = msg_snapshot
-                    elif p.name == "tools":
-                        kwargs["tools"] = tools
-                    elif p.name == "tool_choice":
-                        kwargs["tool_choice"] = tool_choice
-                    elif p.name == "enable_cache":
-                        kwargs["enable_cache"] = False
-                    elif p.name == "deadline_sec":
-                        kwargs["deadline_sec"] = deadline_sec
-                res = complete_fn(**kwargs)
+                call_kwargs = {k: v for k, v in base_kwargs.items() if k in param_names}
+                res = complete_fn(**call_kwargs)
         except (TypeError, ValueError):
             res = complete_fn(msg_snapshot, tools, tool_choice, False, deadline_sec)
 
@@ -679,9 +697,11 @@ class VeriHarnessChallenger:
                 )
                 turn_tools = None
                 turn_tool_choice = None
+                turn_reasoning_effort = "high"
             else:
                 turn_tools = tools_schema
                 turn_tool_choice = "auto"
+                turn_reasoning_effort = None
 
             try:
                 raw_resp = await self._invoke_complete(
@@ -690,6 +710,7 @@ class VeriHarnessChallenger:
                     tools=turn_tools,
                     tool_choice=turn_tool_choice,
                     deadline_sec=effective_deadline,
+                    reasoning_effort=turn_reasoning_effort,
                 )
             except (TimeoutError, asyncio.TimeoutError) as exc:
                 return ChallengerVerdict(

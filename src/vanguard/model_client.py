@@ -32,8 +32,70 @@ import uuid
 
 import openai
 
+from . import protocol_bridge as _protocol_bridge
+from .protocol_bridge import nonneg_token_int
+
 MIN_OUTPUT_TOKENS = 1024
 CONTEXT_MARGIN_TOKENS = 1024
+
+
+def estimate_call_cost_usd(
+    model: str,
+    input_tokens: int = 0,
+    output_tokens: int = 0,
+    cache_read_tokens: int = 0,
+) -> float:
+    """Estimates Google AI Studio / Vertex AI / PLE USD spend for one LLM call."""
+    in_tok = nonneg_token_int(input_tokens)
+    out_tok = nonneg_token_int(output_tokens)
+    cached = min(in_tok, nonneg_token_int(cache_read_tokens))
+    uncached = max(0, in_tok - cached)
+    ident = (model or "").lower()
+
+    if "claude" in ident:
+        in_rate, cache_rate, out_rate = 4.00, 0.40, 20.00
+    elif "flash-lite" in ident or "lite" in ident:
+        in_rate, cache_rate, out_rate = 0.10, 0.01, 0.40
+    elif "gemini-3.8-flash" in ident or "flash" in ident:
+        in_rate, cache_rate, out_rate = 0.50, 0.05, 3.00
+    elif "3.1-pro" in ident or "gemini-3.1" in ident:
+        tier_mult = 2.0 if in_tok > 200_000 else 1.0
+        in_rate = 1.25 * tier_mult
+        cache_rate = 0.125 * tier_mult
+        out_rate = 10.00 * tier_mult
+    elif "argon" in ident or "gemini" in ident:
+        # Gemini 4 Argon: >200k context doubles input & output pricing
+        tier_mult = 2.0 if in_tok > 200_000 else 1.0
+        is_standard = (
+            os.environ.get("ARGON_PRICING_TIER", "").strip().lower() == "standard"
+        )
+        if is_standard:
+            in_rate = 4.00 * tier_mult
+            cache_rate = 0.20 * tier_mult
+            out_rate = 20.00 * tier_mult
+        else:
+            # Nov-30 introductory pricing ($2.00 / $0.10 / $10.00 per 1M)
+            in_rate = 2.00 * tier_mult
+            cache_rate = 0.10 * tier_mult
+            out_rate = 10.00 * tier_mult
+    elif "glm" in ident:
+        in_rate, cache_rate, out_rate = 1.40, 0.28, 4.40
+    elif "gemma" in ident:
+        in_rate, cache_rate, out_rate = 0.15, 0.015, 0.60
+    elif "gpt-oss" in ident:
+        in_rate, cache_rate, out_rate = 0.09, 0.02, 0.36
+    elif "llama" in ident:
+        in_rate, cache_rate, out_rate = 0.35, 0.10, 1.15
+    else:
+        in_rate, cache_rate, out_rate = 2.00, 0.20, 10.00
+
+    return (
+        uncached * in_rate + cached * cache_rate + out_tok * out_rate
+    ) / 1_000_000.0
+
+
+# Synchronize Session.usage() cost tracking in protocol_bridge with updated v1.1 rates.
+_protocol_bridge.estimate_call_cost_usd = estimate_call_cost_usd
 
 RESPONSES_ONLY_RE = re.compile(
     r"/v1/responses|not supported.{0,80} in /v1/chat/completions", re.I
@@ -948,6 +1010,7 @@ class ModelClient:
             else (os.environ.get("REASONING_EFFORT") or None)
         )
         self.effort: str | None = self.profile.normalize_effort(env_effort)
+        self._effort_unsupported: bool = False
         self.token_limit_param: str = "max_completion_tokens"
         self.use_responses_api: bool = self.profile.use_responses_api
         self.include_stream_options: bool = True
@@ -1062,6 +1125,7 @@ class ModelClient:
         tools: list[dict[str, Any]] | None = None,
         tool_choice: Any = "auto",
         max_output_tokens: int | None = None,
+        reasoning_effort: str | None = None,
         extra_kwargs: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Builds fully sanitized `chat.completions.create` keyword arguments."""
@@ -1082,8 +1146,15 @@ class ModelClient:
         }
         if self.include_stream_options:
             raw_params["stream_options"] = {"include_usage": True}
-        if self.effort is not None and "reasoning_effort" not in raw_params:
-            raw_params["reasoning_effort"] = self.effort
+        effective_effort = (
+            self.profile.normalize_effort(reasoning_effort)
+            if reasoning_effort is not None
+            else self.effort
+        )
+        if self._effort_unsupported:
+            raw_params.pop("reasoning_effort", None)
+        elif effective_effort is not None and "reasoning_effort" not in raw_params:
+            raw_params["reasoning_effort"] = effective_effort
         if clean_tools:
             raw_params["tools"] = clean_tools
             if tool_choice is not None:
@@ -1131,6 +1202,7 @@ class ModelClient:
         tools: list[dict[str, Any]] | None,
         tool_choice: Any,
         max_output_tokens: int | None,
+        reasoning_effort: str | None = None,
     ) -> StreamReply:
         clean_tools = sanitize_tool_schemas(tools) if tools else None
         self.last_requested_output = self._compute_output_limit(max_output_tokens)
@@ -1142,8 +1214,13 @@ class ModelClient:
             "include": ["reasoning.encrypted_content"],
             "max_output_tokens": self.last_requested_output,
         }
-        if self.effort:
-            req["reasoning"] = {"effort": self.effort}
+        effective_effort = (
+            self.profile.normalize_effort(reasoning_effort)
+            if reasoning_effort is not None
+            else self.effort
+        )
+        if effective_effort and not self._effort_unsupported:
+            req["reasoning"] = {"effort": effective_effort}
         if clean_tools:
             req["tools"] = [
                 {"type": "function", **t["function"], "strict": False}
@@ -1250,10 +1327,11 @@ class ModelClient:
             self.token_limit_param = "max_tokens"
             return True
 
-        if self.effort is not None and re.search(
+        if (self.effort is not None or not self._effort_unsupported) and re.search(
             r"reasoning[._]effort", error_text, re.I
         ):
             self.effort = None
+            self._effort_unsupported = True
             return True
 
         if self.include_stream_options and re.search(
@@ -1308,6 +1386,7 @@ class ModelClient:
         tool_choice: Any = "auto",
         deadline_sec: float | None = None,
         max_output_tokens: int | None = None,
+        reasoning_effort: str | None = None,
         extra_kwargs: dict[str, Any] | None = None,
     ) -> StreamReply:
         """Streams a completion with strict profile hygiene, 400 adaptation, and retries."""
@@ -1341,6 +1420,7 @@ class ModelClient:
                         tools=tools,
                         tool_choice=tool_choice,
                         max_output_tokens=max_output_tokens,
+                        reasoning_effort=reasoning_effort,
                     )
                 else:
                     kwargs = self.build_chat_kwargs(
@@ -1349,6 +1429,7 @@ class ModelClient:
                         tools=tools,
                         tool_choice=tool_choice,
                         max_output_tokens=max_output_tokens,
+                        reasoning_effort=reasoning_effort,
                         extra_kwargs=extra_kwargs,
                     )
                     coro = self._stream_chat_once(kwargs)

@@ -10,15 +10,20 @@ from .challenger import ChallengerVerdict, VeriHarnessChallenger
 from .container_audit import AuditReport, audit_directory_local, run_container_audit
 from .context_compactor import ContextCompactor, DoomLoopDetector
 from .mcp_supervisor import MCPClient, MCPSupervisor
-from .model_client import ModelClient, ModelProfile, StreamReply, detect_profile
+from .model_client import (
+    ModelClient,
+    ModelProfile,
+    StreamReply,
+    detect_profile,
+    estimate_call_cost_usd,
+)
 from .protocol_bridge import (
     Session,
     WorkspaceTools,
-    estimate_call_cost_usd,
     run_server,
 )
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 __all__ = [
     "AuditReport",

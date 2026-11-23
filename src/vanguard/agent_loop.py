@@ -43,6 +43,7 @@ from .prompts import (
     EMERGENCY_PACKAGE_PROMPT,
     STATIC_SYSTEM_PROMPT,
     THINKING_EXHAUSTED_NUDGE,
+    WORLD_MCP_ACTION_AUDIT_NUDGE,
     WRAP_UP_PROMPT,
     build_challenger_feedback_message,
     build_initial_user_message,
@@ -75,6 +76,65 @@ _DELIVERABLE_WRITE_SIGNAL_RE = re.compile(
     re.IGNORECASE,
 )
 _PARALLEL_SAFE_TOOLS = frozenset({"read_file", "mcp_search", "mcp_find"})
+_BASH_ZERO_EXIT_RE = re.compile(r"^exit_code=0(?:\s|$)")
+_WORLD_MCP_ACTION_PROMPT_RE = re.compile(
+    r"\b(reply|respond|close\s+the\s+case|open\s+a\s+work\s+package|work\s+package|ticket|tracking|send\s+an?\s+email|update\s+the\s+status)\b",
+    re.IGNORECASE,
+)
+_STRONG_MCP_MUTATING_VERBS = frozenset(
+    {
+        "send",
+        "reply",
+        "post",
+        "create",
+        "open",
+        "close",
+        "update",
+        "submit",
+        "write",
+        "edit",
+        "approve",
+        "reject",
+        "assign",
+        "transition",
+        "patch",
+        "put",
+        "delete",
+        "insert",
+        "add",
+        "schedule",
+    }
+)
+_NOUN_AMBIGUOUS_MCP_MUTATING_VERBS = frozenset({"record", "log", "issue"})
+_PURE_READ_MCP_VERBS = frozenset(
+    {
+        "get",
+        "list",
+        "read",
+        "search",
+        "find",
+        "query",
+        "fetch",
+        "view",
+        "show",
+        "inspect",
+        "describe",
+        "count",
+        "lookup",
+        "browse",
+    }
+)
+
+
+def _is_mutating_mcp_tool_name(unprefixed_tool_name: str) -> bool:
+    """Returns True if `unprefixed_tool_name` contains an operational MCP mutating action verb."""
+    camel_norm = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", unprefixed_tool_name or "").lower()
+    tokens = {t for t in re.split(r"[^a-z0-9]+", camel_norm) if t}
+    if tokens & _STRONG_MCP_MUTATING_VERBS:
+        return True
+    if (tokens & _NOUN_AMBIGUOUS_MCP_MUTATING_VERBS) and not (tokens & _PURE_READ_MCP_VERBS):
+        return True
+    return False
 
 VANGUARD_CONTROL_TOOLS: list[dict[str, Any]] = [
     {
@@ -175,6 +235,7 @@ class VanguardAgent:
         max_task_cost_usd: float | None = None,
         enable_baseline_snapshot: bool | None = None,
         enable_auto_audit: bool | None = None,
+        adaptive_effort: bool | None = None,
         scratch_root: str | None = None,
     ) -> None:
         self.session = session
@@ -299,8 +360,42 @@ class VanguardAgent:
         self._in_emergency_packaging: bool = False
         self._mcp_prefixes_touched: set[str] = set()
         self._mcp_breadth_nudged: bool = False
+        self._mutating_mcp_calls: int = 0
+        self._mcp_action_gate_checked: bool = False
+        self.adaptive_effort: bool = (
+            bool(adaptive_effort)
+            if adaptive_effort is not None
+            else os.environ.get("ADAPTIVE_EFFORT", "1").strip()
+            not in ("0", "false", "False")
+        )
+        self._needs_high_effort_next: bool = False
         self.last_audit_report: AuditReport | None = None
         self._pending_committed_summary: str = ""
+
+    @property
+    def has_mcp_tools(self) -> bool:
+        """Returns True when `mcp_supervisor` has discovered at least one MCP tool."""
+        return bool(self.mcp_supervisor.has_tools)
+
+    def _select_turn_effort(
+        self,
+        turn: int | None = None,
+        *,
+        is_wrap_up: bool = False,
+    ) -> str | None:
+        """Selects phase-adaptive `reasoning_effort` for Gemini reasoning models."""
+        if not self.adaptive_effort or self.model_client.profile.family != "gemini":
+            return None
+        t = self._current_turn if turn is None else int(turn)
+        if (
+            is_wrap_up
+            or t <= 2
+            or t >= self.max_turns
+            or self._needs_high_effort_next
+            or bool(self._pending_committed_summary)
+        ):
+            return "high"
+        return "medium"
 
     def _is_scratch_render_image(self, raw_path: str) -> bool:
         """Returns True ONLY for self-rendered preview images inside `/tmp` or `scratch_root`."""
@@ -581,7 +676,11 @@ class VanguardAgent:
                 output = await self.workspace_tools.execute(
                     "bash", args, finish_margin=self.finish_margin_sec
                 )
-                bash_succeeded = isinstance(output, str) and output.startswith("exit_code=0")
+                bash_succeeded = bool(
+                    isinstance(output, str) and _BASH_ZERO_EXIT_RE.match(output)
+                )
+                if not bash_succeeded:
+                    self._needs_high_effort_next = True
                 if gate_Locked and isinstance(output, str):
                     found_now = (
                         await self._refresh_deliverable_status()
@@ -695,6 +794,15 @@ class VanguardAgent:
             render_flag = bool(args.get("render_visuals", True))
             report = await self._run_audit_gate(render_visuals=render_flag)
             self._update_deliverable_flags_from_report(report)
+            if (
+                not report.ok
+                or report.critical_errors
+                or report.warnings
+                or report.xlsx_issues
+                or report.cad_bim_issues
+                or report.dual_path_alerts
+            ):
+                self._needs_high_effort_next = True
             output = report.format_for_prompt()
         elif name == "commit_final_summary":
             summary = str(args.get("summary") or "").strip()
@@ -713,6 +821,33 @@ class VanguardAgent:
             if pref:
                 self._mcp_prefixes_touched.add(pref)
             raw_mcp = await self.mcp_supervisor.execute_tool(name, args)
+            if name not in ("mcp_search", "mcp_find"):
+                raw_target = (
+                    str(args.get("tool") or "").strip()
+                    if name == "mcp_call"
+                    else name
+                )
+                rec, _ = self.mcp_supervisor._resolve_tool(raw_target)  # noqa: SLF001
+                if rec is not None:
+                    unprefixed = rec.raw_name
+                elif "__" in raw_target:
+                    unprefixed = raw_target.split("__", 1)[1]
+                else:
+                    unprefixed = raw_target
+                mcp_failed = (
+                    isinstance(raw_mcp, str)
+                    and raw_mcp.lstrip().lower().startswith("error:")
+                ) or (
+                    isinstance(raw_mcp, list)
+                    and bool(raw_mcp)
+                    and isinstance(raw_mcp[0], dict)
+                    and str(raw_mcp[0].get("text") or "")
+                    .lstrip()
+                    .lower()
+                    .startswith("error:")
+                )
+                if not mcp_failed and _is_mutating_mcp_tool_name(unprefixed):
+                    self._mutating_mcp_calls += 1
             output = adapt_multimodal_output(
                 raw_mcp, supports_vision=self.model_client.profile.supports_vision
             )
@@ -774,6 +909,7 @@ class VanguardAgent:
         tool_choice: Any = "auto",
         enable_cache: bool = True,
         reserve_sec: float = 0.0,
+        reasoning_effort: str | None = None,
     ) -> tuple[Any, list[dict[str, Any]]]:
         """Calls `ModelClient.complete`, compacting automatically on `ContextOverflowError`."""
         current_msgs = messages
@@ -791,6 +927,7 @@ class VanguardAgent:
                     tools=tools,
                     tool_choice=tool_choice,
                     deadline_sec=call_deadline,
+                    reasoning_effort=reasoning_effort,
                 )
                 return reply, current_msgs
             except ContextOverflowError as exc:
@@ -1215,6 +1352,7 @@ class VanguardAgent:
                 tools=None,
                 tool_choice=None,
                 deadline_sec=wrap_deadline,
+                reasoning_effort=self._select_turn_effort(is_wrap_up=True),
             )
             text = (reply.visible_text or reply.text or "").strip()
             if self._pending_committed_summary and (
@@ -1309,6 +1447,7 @@ class VanguardAgent:
                     reserve_sec=self.finish_margin_sec,
                 )
 
+            turn_effort = self._select_turn_effort(self._current_turn)
             try:
                 reply, messages = await self._complete_with_overflow_recovery(
                     messages,
@@ -1316,6 +1455,7 @@ class VanguardAgent:
                     tool_choice="auto",
                     enable_cache=True,
                     reserve_sec=self.finish_margin_sec,
+                    reasoning_effort=turn_effort,
                 )
             except OutOfTimeError:
                 return await self._wrap_up_before_deadline(messages, tools=tools)
@@ -1350,6 +1490,7 @@ class VanguardAgent:
                 )
                 continue
 
+            self._needs_high_effort_next = False
             consecutive_thinking_exhausted = 0
             messages.append(reply.to_message())
 
@@ -1398,8 +1539,28 @@ class VanguardAgent:
                 if candidate_summary:
                     self.session.draft_final_message = candidate_summary
 
-            # Candidate completion reached: run Two-Gate Pre-Completion Verification
+            # Candidate completion reached: World MCP Action-Completion Gate + Two-Gate Verification
             rem_now = self.session.time_left()
+            if (
+                self.enable_auto_audit
+                and self.has_mcp_tools
+                and not self._mcp_action_gate_checked
+                and self._mutating_mcp_calls == 0
+                and _WORLD_MCP_ACTION_PROMPT_RE.search(self.session.instruction or "")
+                and (rem_now is None or rem_now > self.finish_margin_sec + 5.0)
+            ):
+                self._mcp_action_gate_checked = True
+                self._needs_high_effort_next = True
+                self._pending_committed_summary = ""
+                await self.session.log(
+                    "agent_loop: World MCP Action-Completion Gate triggered "
+                    "(0 mutating MCP calls on operational prompt; injecting 1-time audit nudge)"
+                )
+                messages = merge_adjacent_users(
+                    [*messages, {"role": "user", "content": WORLD_MCP_ACTION_AUDIT_NUDGE}]
+                )
+                continue
+
             time_ok_for_verify = (
                 rem_now is None or rem_now > self.finish_margin_sec + 15.0
             )
@@ -1426,6 +1587,7 @@ class VanguardAgent:
                     audit_report.ok = False
                 if not audit_report.ok:
                     gate1_rounds_used += 1
+                    self._needs_high_effort_next = True
                     self._pending_committed_summary = ""
                     await self.session.log(
                         f"agent_loop: Gate 1 AuditReport found {len(audit_report.critical_errors)} critical error(s) "
@@ -1461,6 +1623,7 @@ class VanguardAgent:
                 )
                 if not verdict.passed and not verdict.skipped:
                     challenger_rounds_used += 1
+                    self._needs_high_effort_next = True
                     self._pending_committed_summary = ""
                     await self.session.log(
                         f"agent_loop: Gate 2 VeriHarnessChallenger requested fixes "
