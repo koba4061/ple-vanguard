@@ -2757,6 +2757,168 @@ def verify_boxes_setbacks_and_clashes(
     }
 
 
+def solve_sparse_or_dense_linear(
+    K: Any,
+    f: Sequence[float] | Any,
+    *,
+    max_dense_dof: int = 400,
+) -> list[float]:
+    """Solve linear system ``K @ u = f`` using sparse CSC ``spsolve`` above ``max_dense_dof``.
+
+    Automatically routes large FEM / thermal / hydraulic stiffness systems (``n > max_dense_dof``
+    or already-sparse ``scipy.sparse`` matrices) through ``scipy.sparse.linalg.spsolve``, falling
+    back to ``numpy.linalg.solve`` or pure-Python partial-pivoting Gaussian elimination.
+    """
+    rhs = [float(v) for v in f]
+    n = len(rhs)
+    if n == 0:
+        return []
+    for idx, val in enumerate(rhs):
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite RHS entry f[{idx}]={val!r}")
+
+    try:
+        import numpy as np  # type: ignore
+    except ImportError:
+        np = None  # type: ignore[assignment]
+
+    if np is not None:
+        try:
+            import scipy.sparse as sp  # type: ignore
+            import scipy.sparse.linalg as spla  # type: ignore
+        except ImportError:
+            sp = None  # type: ignore[assignment]
+            spla = None  # type: ignore[assignment]
+
+        if sp is not None and spla is not None and (sp.issparse(K) or n > max_dense_dof):
+            K_csc = K.tocsc() if sp.issparse(K) else sp.csc_matrix(np.asarray(K, dtype=float))
+            if K_csc.shape != (n, n):
+                raise ValueError(f"Matrix shape {K_csc.shape} does not match RHS length {n}")
+            sol = np.asarray(spla.spsolve(K_csc, np.asarray(rhs, dtype=float)), dtype=float).reshape(-1)
+            if sol.shape[0] != n or not bool(np.all(np.isfinite(sol))):
+                raise ValueError("Sparse linear solve produced singular/NaN solution")
+            return [float(x) for x in sol.tolist()]
+
+        K_arr = np.asarray(K, dtype=float)
+        if K_arr.shape != (n, n):
+            raise ValueError(f"Matrix shape {K_arr.shape} does not match RHS length {n}")
+        if not bool(np.all(np.isfinite(K_arr))):
+            raise ValueError("Non-finite entries in matrix K")
+        sol_dense = np.linalg.solve(K_arr, np.asarray(rhs, dtype=float))
+        if not bool(np.all(np.isfinite(sol_dense))):
+            raise ValueError("Dense linear solve produced non-finite solution")
+        return [float(x) for x in sol_dense.tolist()]
+
+    # Pure-Python partial-pivoting Gaussian elimination fallback
+    aug: list[list[float]] = []
+    for r_idx, row in enumerate(K):
+        row_vals = [float(v) for v in row]
+        if len(row_vals) != n:
+            raise ValueError(f"Row {r_idx} has length {len(row_vals)}, expected {n}")
+        for c_idx, val in enumerate(row_vals):
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite entry K[{r_idx}][{c_idx}]={val!r}")
+        aug.append(row_vals + [rhs[r_idx]])
+
+    for col in range(n):
+        pivot = max(range(col, n), key=lambda r: abs(aug[r][col]))
+        if abs(aug[pivot][col]) <= 1e-15:
+            raise ValueError(f"Singular matrix at pivot column {col}")
+        if pivot != col:
+            aug[col], aug[pivot] = aug[pivot], aug[col]
+        piv_val = aug[col][col]
+        for r in range(col + 1, n):
+            factor = aug[r][col] / piv_val
+            if factor == 0.0:
+                continue
+            for c in range(col, n + 1):
+                aug[r][c] -= factor * aug[col][c]
+
+    out = [0.0] * n
+    for r in range(n - 1, -1, -1):
+        acc = aug[r][n]
+        for c in range(r + 1, n):
+            acc -= aug[r][c] * out[c]
+        out[r] = acc / aug[r][r]
+    return out
+
+
+def inspect_tabular_schemas(
+    root_dir: str | Path,
+    *,
+    max_files: int = 30,
+    sample_rows: int = 2,
+) -> list[dict[str, Any]]:
+    """One-call schema discovery across ``.csv``, ``.tsv``, and ``.xlsx`` files under ``root_dir``.
+
+    Eliminates multi-turn exploratory shell loops by returning headers, row counts, and sample
+    rows for CSV/TSV tables alongside worksheet summaries from ``inspect_xlsx_workbook``.
+    """
+    import csv
+
+    base = Path(root_dir)
+    if not base.exists():
+        return []
+
+    skip_dirs = {".git", "__pycache__", "node_modules", ".venv", "venv", "_vanguard", ".apps_data"}
+    candidates: list[Path] = []
+    if base.is_file():
+        candidates.append(base)
+    else:
+        for dp, dns, fns in os.walk(base, followlinks=False):
+            dns[:] = sorted(d for d in dns if d not in skip_dirs)
+            for fn in sorted(fns):
+                ext = os.path.splitext(fn)[1].lower()
+                if ext in {".csv", ".tsv", ".xlsx"}:
+                    candidates.append(Path(dp) / fn)
+                    if len(candidates) >= max_files:
+                        break
+            if len(candidates) >= max_files:
+                break
+
+    results: list[dict[str, Any]] = []
+    for fpath in candidates[:max_files]:
+        ext = fpath.suffix.lower()
+        rel = fpath.name if base.is_file() else str(fpath.relative_to(base)).replace("\\", "/")
+        if ext in {".csv", ".tsv"}:
+            delim = "\t" if ext == ".tsv" else ","
+            headers: list[str] = []
+            samples: list[list[str]] = []
+            row_count = 0
+            try:
+                with fpath.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+                    reader = csv.reader(fh, delimiter=delim)
+                    for idx, row in enumerate(reader):
+                        if idx == 0:
+                            headers = [str(c) for c in row[:40]]
+                        else:
+                            row_count += 1
+                            if len(samples) < sample_rows:
+                                samples.append([str(c)[:120] for c in row[:40]])
+                results.append(
+                    {
+                        "rel_path": rel,
+                        "format": ext.lstrip("."),
+                        "headers": headers,
+                        "data_rows": row_count,
+                        "sample_rows": samples,
+                    }
+                )
+            except OSError as exc:
+                results.append({"rel_path": rel, "format": ext.lstrip("."), "error": str(exc)})
+        elif ext == ".xlsx":
+            wb_info = inspect_xlsx_workbook(str(fpath))
+            results.append(
+                {
+                    "rel_path": rel,
+                    "format": "xlsx",
+                    "sheets": wb_info.get("sheets", []),
+                    "formula_error_cells": wb_info.get("formula_error_cells", []),
+                }
+            )
+    return results
+
+
 ENG_TOOLKIT_SOURCE: str = (
     Path(__file__).read_text(encoding="utf-8") if "__file__" in globals() else ""
 )
@@ -2802,6 +2964,7 @@ __all__ = [
     "fds_characteristic_fire_diameter",
     "ieee1547_fast_track_screen",
     "inspect_dxf_drawing",
+    "inspect_tabular_schemas",
     "inspect_xlsx_workbook",
     "neher_mcgrath_ampacity_scale",
     "pipe_velocity_fps",
@@ -2811,6 +2974,7 @@ __all__ = [
     "reynolds_number",
     "sdi_flexibility_factor_from_g_prime",
     "solve_discrete_catalog_milp",
+    "solve_sparse_or_dense_linear",
     "spv_factor",
     "sync_dual_filesystem_paths",
     "terzaghi_1d_consolidation_settlement",

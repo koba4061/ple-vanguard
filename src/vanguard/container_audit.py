@@ -177,14 +177,23 @@ def _parse_baseline_set(baseline_snapshot: list[str] | None) -> tuple[set[str], 
     for entry in baseline_snapshot:
         if not entry:
             continue
+        raw_p = entry.split("|", 1)[0] if "|" in entry else entry
+        norm_p = _norm_slash(raw_p)
+        paths.add(norm_p)
+        sz_val: int | None = None
         if "|" in entry:
             parts = entry.split("|")
-            norm_p = _norm_slash(parts[0])
-            paths.add(norm_p)
             if len(parts) >= 2 and parts[1].isdigit():
-                sizes[norm_p] = int(parts[1])
-        else:
-            paths.add(_norm_slash(entry))
+                sz_val = int(parts[1])
+                sizes[norm_p] = sz_val
+        try:
+            if _os.path.exists(raw_p):
+                real_p = _norm_slash(_os.path.realpath(raw_p))
+                paths.add(real_p)
+                if sz_val is not None:
+                    sizes[real_p] = sz_val
+        except OSError:
+            pass
     return paths, sizes
 
 
@@ -1288,10 +1297,15 @@ def _run_audit_engine(
         if not raw_target:
             continue
         if _os.path.islink(raw_target):
-            critical_errors.append(
-                f"Symlink rejected in deliverable path: {raw_target} (symlinks are prohibited in deliverables)."
-            )
-            continue
+            if _os.path.isdir(raw_target):
+                # Resolve container OS directory mount symlinks (e.g. World-MCP `/app/files -> /filesystem`)
+                # while still rejecting symlink files and all nested symlinks inside the walked tree below.
+                raw_target = _os.path.realpath(raw_target)
+            else:
+                critical_errors.append(
+                    f"Symlink rejected in deliverable path: {raw_target} (symlinks are prohibited in deliverables)."
+                )
+                continue
         if not _os.path.exists(raw_target):
             continue
 

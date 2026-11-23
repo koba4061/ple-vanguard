@@ -815,6 +815,127 @@ def test_challenger_default_max_turns_4_and_high_effort_on_final_synthesis() -> 
     assert extra_seen == [None, {"reasoning_effort": "high"}]
 
 
+def test_world_mcp_root_directory_symlink_allowed_while_nested_symlinks_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify `/app/files -> /filesystem` top-level mount symlink passes while deliverable symlinks fail."""
+    import os
+
+    fs_root = tmp_path / "filesystem"
+    fs_root.mkdir()
+    input_doc = fs_root / "reference_spec.txt"
+    input_doc.write_text("baseline spec", encoding="utf-8")
+    deliverable = fs_root / "estimate_audit.md"
+    deliverable.write_text("# Audit\nAll items verified.\n", encoding="utf-8")
+
+    app_files = tmp_path / "app_files"
+    try:
+        os.symlink(fs_root, app_files, target_is_directory=True)
+    except OSError:
+        # Windows fallback without SeCreateSymbolicLinkPrivilege
+        app_files.mkdir()
+        (app_files / "reference_spec.txt").write_text("baseline spec", encoding="utf-8")
+        (app_files / "estimate_audit.md").write_text("# Audit\nAll items verified.\n", encoding="utf-8")
+        orig_islink = os.path.islink
+        orig_realpath = os.path.realpath
+        monkeypatch.setattr(
+            os.path,
+            "islink",
+            lambda p: os.path.abspath(str(p)) == os.path.abspath(str(app_files)) or orig_islink(p),
+        )
+        monkeypatch.setattr(
+            os.path,
+            "realpath",
+            lambda p: str(fs_root)
+            if os.path.abspath(str(p)) == os.path.abspath(str(app_files))
+            else orig_realpath(p),
+        )
+
+    baseline = [f"{app_files / 'reference_spec.txt'}|{input_doc.stat().st_size}"]
+    rep_ok = audit_directory_local(
+        [str(app_files), str(fs_root)],
+        render_visuals=False,
+        baseline_snapshot=baseline,
+    )
+    assert rep_ok.ok is True, f"Unexpected audit failure on root dir mount symlink: {rep_ok.critical_errors}"
+    assert len(rep_ok.files) == 1
+    assert rep_ok.files[0]["rel_path"] == "estimate_audit.md"
+
+    # Top-level symlink to a FILE must still be rejected
+    file_link = tmp_path / "direct_file_symlink.md"
+    try:
+        os.symlink(deliverable, file_link)
+    except OSError:
+        file_link.write_text("sim", encoding="utf-8")
+        prev_islink = os.path.islink
+        monkeypatch.setattr(
+            os.path,
+            "islink",
+            lambda p: os.path.abspath(str(p)) == os.path.abspath(str(file_link)) or prev_islink(p),
+        )
+    rep_bad = audit_directory_local([str(file_link)], render_visuals=False)
+    assert rep_bad.ok is False
+    assert any("Symlink rejected in deliverable path" in e for e in rep_bad.critical_errors)
+
+
+def test_sparse_or_dense_linear_solver_and_tabular_schema_inspector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Small 3x3 tridiagonal system
+    K3 = [
+        [2.0, -1.0, 0.0],
+        [-1.0, 2.0, -1.0],
+        [0.0, -1.0, 2.0],
+    ]
+    f3 = [1.0, 0.0, 1.0]
+    u3 = tk.solve_sparse_or_dense_linear(K3, f3, max_dense_dof=10)
+    assert u3 == pytest.approx([1.0, 1.0, 1.0], rel=1e-9)
+
+    # 2. Larger tridiagonal system routed above max_dense_dof
+    n = 80
+    Kn = [[0.0] * n for _ in range(n)]
+    fn = [0.0] * n
+    for i in range(n):
+        Kn[i][i] = 2.0
+        if i > 0:
+            Kn[i][i - 1] = -1.0
+        if i + 1 < n:
+            Kn[i][i + 1] = -1.0
+    fn[0] = 1.0
+    fn[-1] = 1.0
+    un = tk.solve_sparse_or_dense_linear(Kn, fn, max_dense_dof=32)
+    assert len(un) == n
+    assert un[0] == pytest.approx(1.0, rel=1e-7)
+    assert un[n // 2] == pytest.approx(1.0, rel=1e-7)
+
+    # 3. Pure-Python Gaussian elimination fallback when numpy is absent
+    monkeypatch.setitem(sys.modules, "numpy", None)
+    u3_py = tk.solve_sparse_or_dense_linear(K3, f3)
+    assert u3_py == pytest.approx([1.0, 1.0, 1.0], rel=1e-9)
+
+    # 4. One-call tabular schema inspector across CSV + XLSX
+    data_dir = tmp_path / "tables"
+    data_dir.mkdir()
+    (data_dir / "bid_items.csv").write_text(
+        "item_code,description,qty,unit_price\n03-3000,Structural Concrete,120,245.50\n05-1200,Structural Steel,45,3800.00\n",
+        encoding="utf-8",
+    )
+    _write_minimal_xlsx(
+        data_dir / "summary.xlsx",
+        [
+            [("A1", "inlineStr", None, "Metric"), ("B1", "inlineStr", None, "Value")],
+            [("A2", "inlineStr", None, "TotalUSD"), ("B2", "", "SUM(10,20)", "30")],
+        ],
+    )
+    schemas = tk.inspect_tabular_schemas(data_dir)
+    by_rel = {s["rel_path"]: s for s in schemas}
+    assert "bid_items.csv" in by_rel
+    assert by_rel["bid_items.csv"]["headers"] == ["item_code", "description", "qty", "unit_price"]
+    assert by_rel["bid_items.csv"]["data_rows"] == 2
+    assert "summary.xlsx" in by_rel
+    assert len(by_rel["summary.xlsx"]["sheets"]) == 1
+
+
 def test_owned_files_pure_lf_and_no_secret_patterns() -> None:
     owned_files = [
         REPO_ROOT / "src" / "vanguard" / "eng_toolkit.py",
