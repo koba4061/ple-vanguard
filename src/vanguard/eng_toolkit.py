@@ -170,7 +170,8 @@ def upv_star_factor(discount_rate: float, escalation_rate: float, years: int) ->
     """Modified Uniform Present Value (UPV*) factor per NIST Handbook 135.
 
     Computes sum_{t=1..N} ((1 + e) / (1 + d))^t in closed form with safe
-    series handling when |discount_rate - escalation_rate| < 1e-12.
+    higher-order Taylor series handling when |discount_rate - escalation_rate| < 1e-6
+    so relative accuracy stays < 1e-14 across all study horizons.
     """
     d = _ensure_finite("discount_rate", discount_rate)
     e = _ensure_finite("escalation_rate", escalation_rate)
@@ -183,9 +184,25 @@ def upv_star_factor(discount_rate: float, escalation_rate: float, years: int) ->
     if years == 0:
         return 0.0
 
-    if abs(d - e) < 1e-12:
-        delta = (e - d) / (1.0 + d)
-        return float(years) + 0.5 * delta * float(years) * float(years + 1)
+    delta = (e - d) / (1.0 + d)
+    if abs(d - e) < 1e-6 or abs(delta) < 1e-6:
+        n = float(years)
+        c1 = 0.5 * n * (n + 1.0)
+        c2 = n * (n + 1.0) * (n - 1.0) / 6.0
+        c3 = n * (n + 1.0) * (n - 1.0) * (n - 2.0) / 24.0
+        return math.fsum(
+            [
+                n,
+                c1 * delta,
+                c2 * (delta * delta),
+                c3 * (delta * delta * delta),
+            ]
+        )
+
+    if abs(delta) < 1e-2:
+        return -((1.0 + e) / (d - e)) * math.expm1(
+            float(years) * math.log1p(delta)
+        )
 
     q = (1.0 + e) / (1.0 + d)
     return ((1.0 + e) / (d - e)) * (1.0 - (q**years))
@@ -2913,7 +2930,10 @@ def inspect_tabular_schemas(
                     "rel_path": rel,
                     "format": "xlsx",
                     "sheets": wb_info.get("sheets", []),
-                    "formula_error_cells": wb_info.get("formula_error_cells", []),
+                    "formula_error_cells": wb_info.get(
+                        "error_cells", wb_info.get("formula_error_cells", [])
+                    ),
+                    "uncached_cells": wb_info.get("uncached_cells", []),
                 }
             )
     return results

@@ -19,6 +19,7 @@ Key guarantees:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import copy
@@ -63,8 +64,12 @@ def estimate_call_cost_usd(
         in_rate = 1.25 * tier_mult
         cache_rate = 0.125 * tier_mult
         out_rate = 10.00 * tier_mult
-    elif "argon" in ident or "gemini" in ident:
-        # Gemini 4 Argon: >200k context doubles input & output pricing
+    elif "neon" in ident:
+        in_rate, cache_rate, out_rate = 3.00, 0.15, 15.00
+    elif "hydrogen" in ident:
+        in_rate, cache_rate, out_rate = 1.50, 0.075, 7.50
+    elif "carbon" in ident or "argon" in ident or "gemini" in ident:
+        # Gemini 4 Carbon / Argon: >200k context doubles input & output pricing
         tier_mult = 2.0 if in_tok > 200_000 else 1.0
         is_standard = (
             os.environ.get("ARGON_PRICING_TIER", "").strip().lower() == "standard"
@@ -94,7 +99,7 @@ def estimate_call_cost_usd(
     ) / 1_000_000.0
 
 
-# Synchronize Session.usage() cost tracking in protocol_bridge with updated v1.1 rates.
+# Synchronize Session.usage() cost tracking in protocol_bridge with updated v1.2 rates.
 _protocol_bridge.estimate_call_cost_usd = estimate_call_cost_usd
 
 RESPONSES_ONLY_RE = re.compile(
@@ -202,6 +207,7 @@ class ModelProfile:
 
     family: str
     default_effort: str | None = "high"
+    allow_xhigh: bool = False
     strict_drop_params: bool = False
     supports_cache_control: bool = False
     supports_vision: bool = True
@@ -217,7 +223,12 @@ class ModelProfile:
         cleaned = str(effort).strip().lower()
         if not cleaned or cleaned in ("none", "off", "disabled"):
             return None
-        if self.family in ("gemini", "gpt-oss") and cleaned in ("max", "xhigh"):
+        if self.family == "gemini":
+            if self.allow_xhigh:
+                return "xhigh" if cleaned == "max" else cleaned
+            if cleaned in ("max", "xhigh"):
+                return "high"
+        if self.family == "gpt-oss" and cleaned in ("max", "xhigh"):
             return "high"
         return cleaned
 
@@ -313,10 +324,12 @@ def detect_profile(model_name: str, model_api: str = "") -> ModelProfile:
                 }
             ),
         )
-    if "gemini" in ident:
+    if any(tok in ident for tok in ("gemini", "neon", "carbon", "argon", "hydrogen")):
+        is_neon = "neon" in ident
         return ModelProfile(
             family="gemini",
-            default_effort="high",
+            default_effort="xhigh" if is_neon else "high",
+            allow_xhigh=is_neon,
             strict_drop_params=False,
             supports_cache_control=False,
             supports_vision=True,
@@ -647,28 +660,252 @@ def filter_signed_thinking(message: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+_TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
+_GEMMA_QUOTE_TOK_RE = re.compile(r'<\|"\|>(.*?)<\|"\|>', flags=re.S)
+_UNQUOTED_KEY_RE = re.compile(r"([{,])\s*([A-Za-z_]\w*)\s*:")
+_LEAKED_CALL_RE = re.compile(
+    r"(?:<\|tool_call\|>\s*call:(?P<g_name>[A-Za-z0-9_.\-:]+)\s*(?P<g_args>\{(?:(?!<\|tool_call\|>).)*?\})\s*<\|/tool_call\|>)"
+    r"|(?:<(?:tool_call|function_call)>\s*(?:call:(?P<xc_name>[A-Za-z0-9_.\-:]+)\s*(?P<xc_args>\{(?:(?!</(?:tool_call|function_call)>).)*?\})|(?P<x_body>\{(?:(?!</(?:tool_call|function_call)>).)*?\}))\s*</(?:tool_call|function_call)>)"
+    r"|(?:```(?:tool_call|function_call|json)\s*(?P<f_body>\{\s*[\"']?(?:name|tool)[\"']?\s*:(?:(?!```).)*?\})\s*```)",
+    flags=re.S,
+)
+
+
+def _reject_json_constants(val: str) -> Any:
+    raise ValueError(f"{val} is not valid JSON")
+
+
+def coerce_tool_args(raw: Any) -> dict[str, Any] | None:
+    """Repairs double-encoded JSON, trailing commas, Gemma `<|\"|>` quotes, and Python literal dicts."""
+    if isinstance(raw, dict):
+        try:
+            json.dumps(raw, ensure_ascii=False, allow_nan=False)
+            return dict(raw)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(raw, str):
+        return None
+    text = _GEMMA_QUOTE_TOK_RE.sub(
+        lambda m: json.dumps(m.group(1), ensure_ascii=False), raw.strip()
+    )
+    if not text:
+        return None
+
+    for candidate in (text, _TRAILING_COMMA_RE.sub(r"\1", text)):
+        try:
+            parsed = json.loads(candidate, parse_constant=_reject_json_constants)
+            for _ in range(2):
+                if isinstance(parsed, str):
+                    inner = parsed.strip()
+                    try:
+                        parsed = json.loads(
+                            inner, parse_constant=_reject_json_constants
+                        )
+                    except ValueError:
+                        parsed = json.loads(
+                            _TRAILING_COMMA_RE.sub(r"\1", inner),
+                            parse_constant=_reject_json_constants,
+                        )
+                else:
+                    break
+            if isinstance(parsed, dict):
+                json.dumps(parsed, ensure_ascii=False, allow_nan=False)
+                return parsed
+        except (TypeError, ValueError):
+            pass
+
+    trimmed_comma = _TRAILING_COMMA_RE.sub(r"\1", text)
+    gemma_quoted = _UNQUOTED_KEY_RE.sub(r'\1 "\2":', text)
+    gemma_quoted_trimmed = _TRAILING_COMMA_RE.sub(r"\1", gemma_quoted)
+    for candidate in (text, trimmed_comma, gemma_quoted, gemma_quoted_trimmed):
+        try:
+            val = ast.literal_eval(candidate)
+            if isinstance(val, str):
+                val = coerce_tool_args(val)
+            if isinstance(val, dict):
+                json.dumps(val, ensure_ascii=False, allow_nan=False)
+                return val
+        except (SyntaxError, ValueError, TypeError, MemoryError, RecursionError):
+            continue
+    return None
+
+
+def _resolve_leaked_tool_name(
+    raw_name: str, valid_tools: set[str] | None
+) -> str | None:
+    clean = (raw_name or "").split("<|")[0].strip()
+    if not clean:
+        return None
+    if valid_tools is None:
+        return clean
+    if clean in valid_tools:
+        return clean
+    for sep in (".", "/", ":"):
+        if sep in clean:
+            alt = re.sub(r"[^A-Za-z0-9_-]", "_", clean.replace(sep, "__", 1))[:64]
+            if alt in valid_tools:
+                return alt
+    norm = re.sub(r"[^A-Za-z0-9_-]", "_", clean)[:64]
+    if norm in valid_tools:
+        return norm
+    return None
+
+
+def extract_leaked_tool_calls(
+    text: str, valid_tools: set[str] | None = None
+) -> tuple[list[dict[str, Any]], str]:
+    """Extracts leaked Gemma/XML/fenced tool calls matching `valid_tools` and strips matched spans."""
+    if not text:
+        return [], ""
+    extracted: list[dict[str, Any]] = []
+    spans_to_strip: list[tuple[int, int]] = []
+
+    for m in _LEAKED_CALL_RE.finditer(text):
+        g_name = m.group("g_name") or m.group("xc_name")
+        if g_name:
+            cand_name = g_name
+            raw_args: Any = m.group("g_args") or m.group("xc_args") or "{}"
+        else:
+            blob = coerce_tool_args(m.group("x_body") or m.group("f_body"))
+            if not isinstance(blob, dict):
+                continue
+            cand_name = str(blob.get("name") or blob.get("tool") or "")
+            if "arguments" in blob:
+                raw_args = blob["arguments"]
+            elif "parameters" in blob:
+                raw_args = blob["parameters"]
+            else:
+                raw_args = {
+                    k: v for k, v in blob.items() if k not in ("name", "tool")
+                }
+
+        resolved_name = _resolve_leaked_tool_name(cand_name, valid_tools)
+        if not resolved_name:
+            continue
+        coerced_args = (
+            {}
+            if (isinstance(raw_args, str) and not raw_args.strip())
+            else coerce_tool_args(raw_args)
+        )
+        if coerced_args is None:
+            continue
+        canonical = (
+            json.dumps(coerced_args, ensure_ascii=False)
+            .encode("utf-8", "replace")
+            .decode("utf-8")
+        )
+        extracted.append(
+            {
+                "id": f"call_{uuid.uuid4().hex[:12]}",
+                "name": resolved_name,
+                "raw_arguments": canonical,
+                "arguments": canonical,
+                "parsed_arguments": coerced_args,
+                "parse_error": None,
+                "extra": {},
+                "function_extra": {},
+            }
+        )
+        spans_to_strip.append((m.start(), m.end()))
+
+    if not spans_to_strip:
+        return [], text
+
+    parts: list[str] = []
+    cursor = 0
+    for s_idx, e_idx in spans_to_strip:
+        parts.append(text[cursor:s_idx])
+        cursor = e_idx
+    parts.append(text[cursor:])
+    cleaned_text = "".join(parts).strip()
+    return extracted, cleaned_text
+
+
+def normalize_assistant_turn(
+    msg: dict[str, Any], valid_tools: set[str] | None = None
+) -> dict[str, Any]:
+    """Canonicalizes assistant `tool_calls` and rescues leaked tool tags prior to history append."""
+    out = copy.deepcopy(msg)
+    calls = list(out.get("tool_calls") or [])
+    raw_content = out.get("content")
+    content_str = raw_content if isinstance(raw_content, str) else ""
+
+    if not calls and content_str:
+        vis_body = strip_think_tags(content_str)
+        rescued, stripped_vis = extract_leaked_tool_calls(vis_body, valid_tools)
+        if rescued:
+            calls = [
+                {
+                    "id": c["id"],
+                    "type": "function",
+                    "function": {
+                        "name": c["name"],
+                        "arguments": c["arguments"],
+                    },
+                }
+                for c in rescued
+            ]
+            out["content"] = stripped_vis if stripped_vis else None
+
+    for tc in calls:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function")
+        if isinstance(fn, dict):
+            raw_a = fn.get("arguments", "{}")
+            repaired = (
+                {}
+                if (isinstance(raw_a, str) and not raw_a.strip())
+                else coerce_tool_args(raw_a)
+            )
+            fn["arguments"] = json.dumps(
+                repaired if repaired is not None else {}, ensure_ascii=False
+            )
+
+    if calls:
+        out["tool_calls"] = calls
+    return out
+
+
 def canonicalize_tool_call(call: dict[str, Any]) -> dict[str, Any]:
-    """Canonicalizes tool arguments JSON, replacing malformed JSON with `'{}'`."""
+    """Canonicalizes tool arguments JSON (repairing Python literals/trailing commas), replacing unrecoverable JSON with `'{}'`."""
     raw_args = call.get("raw_arguments")
     if raw_args is None:
         raw_args = call.get("arguments") or ""
 
-    def _reject_constants(val: str) -> Any:
-        raise ValueError(f"{val} is not valid JSON")
-
     try:
-        parsed = json.loads(raw_args or "{}", parse_constant=_reject_constants)
+        parsed = json.loads(raw_args or "{}", parse_constant=_reject_json_constants)
+        if isinstance(parsed, str):
+            coerced_str = coerce_tool_args(parsed)
+            if coerced_str is not None:
+                parsed = coerced_str
         if not isinstance(parsed, dict):
             raise ValueError("tool arguments must be a JSON object")
         canonical = (
-            json.dumps(parsed, ensure_ascii=False)
+            json.dumps(parsed, ensure_ascii=False, allow_nan=False)
             .encode("utf-8", "replace")
             .decode("utf-8")
         )
         call["arguments"] = canonical
         call["parsed_arguments"] = parsed
         call["parse_error"] = None
+        return call
     except ValueError as exc:
+        repaired = (
+            coerce_tool_args(raw_args)
+            if (isinstance(raw_args, str) and raw_args.strip()) or isinstance(raw_args, dict)
+            else None
+        )
+        if isinstance(repaired, dict):
+            canonical = (
+                json.dumps(repaired, ensure_ascii=False, allow_nan=False)
+                .encode("utf-8", "replace")
+                .decode("utf-8")
+            )
+            call["arguments"] = canonical
+            call["parsed_arguments"] = repaired
+            call["parse_error"] = None
+            return call
         call["arguments"] = "{}"
         call["parsed_arguments"] = None
         call["parse_error"] = str(exc)
@@ -846,7 +1083,7 @@ class _StreamAccumulator:
         except ValueError:
             return False
 
-    def build_reply(self) -> StreamReply:
+    def build_reply(self, valid_tools: set[str] | None = None) -> StreamReply:
         finalized_calls: list[dict[str, Any]] = []
         for raw_call in self._calls.values():
             call = dict(raw_call)
@@ -855,18 +1092,29 @@ class _StreamAccumulator:
             canonicalize_tool_call(call)
             finalized_calls.append(call)
 
-        vis = strip_think_tags(self.text)
+        raw_text = self.text
+        vis = strip_think_tags(raw_text)
+        finish = self.finish_reason
+        if not finalized_calls and vis and valid_tools:
+            rescued, stripped_vis = extract_leaked_tool_calls(vis, valid_tools)
+            if rescued:
+                finalized_calls = rescued
+                vis = stripped_vis
+                raw_text = stripped_vis
+                if finish in ("stop", None):
+                    finish = "tool_calls"
+
         thinking_exhausted = bool(
-            self.finish_reason == "length"
+            finish == "length"
             and not vis.strip()
             and not finalized_calls
         )
         return StreamReply(
-            text=self.text,
+            text=raw_text,
             visible_text=vis,
             reasoning=self.reasoning,
             calls=finalized_calls,
-            finish_reason=self.finish_reason,
+            finish_reason=finish,
             thinking_exhausted=thinking_exhausted,
             input_tokens=self.input_tokens,
             output_tokens=self.output_tokens,
@@ -1193,7 +1441,14 @@ class ModelClient:
                 )
                 for tc_part in getattr(delta, "tool_calls", None) or []:
                     acc.add_call_delta(tc_part)
-        return acc.build_reply()
+        valid_tools = {
+            str(t["function"]["name"])
+            for t in (kwargs.get("tools") or [])
+            if isinstance(t, dict)
+            and isinstance(t.get("function"), dict)
+            and t["function"].get("name")
+        }
+        return acc.build_reply(valid_tools=valid_tools or None)
 
     async def _stream_responses_once(
         self,
@@ -1285,7 +1540,14 @@ class ModelClient:
                         acc.finish_reason = (
                             inc_reason if inc_reason == "content_filter" else "length"
                         )
-        return acc.build_reply()
+        valid_tools = {
+            str(t["function"]["name"])
+            for t in (clean_tools or [])
+            if isinstance(t, dict)
+            and isinstance(t.get("function"), dict)
+            and t["function"].get("name")
+        }
+        return acc.build_reply(valid_tools=valid_tools or None)
 
     def _learn_context(self, error_text: str) -> bool:
         w_match = WINDOW_RE.search(error_text)

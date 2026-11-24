@@ -20,14 +20,15 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import itertools
 import json
+import math
 import re
 import time
 from typing import Any
 
-from .model_client import sanitize_tool_schemas
+from .model_client import coerce_tool_args, sanitize_tool_schemas
 from .protocol_bridge import Session, TaskError, positive_int, sanitize_utf8
 
 DIRECT_MAX_TOOLS = 64
@@ -57,7 +58,11 @@ READ_ONLY_VERBS = frozenset(
         "ping",
         "lookup",
         "whois",
+        "whoami",
+        "health",
         "browse",
+        "filter",
+        "download",
         "head",
         "stat",
         "exists",
@@ -83,9 +88,12 @@ MUTATING_VERBS = frozenset(
         "delete",
         "remove",
         "drop",
+        "open",
         "close",
         "reopen",
         "assign",
+        "transition",
+        "upsert",
         "move",
         "copy",
         "rename",
@@ -105,6 +113,31 @@ MUTATING_VERBS = frozenset(
         "execute",
         "run",
     }
+)
+ALL_CRUD_VERBS = READ_ONLY_VERBS | MUTATING_VERBS
+SHALLOW_META_VERBS = frozenset({"ping", "health", "status", "whoami", "whois"})
+LIST_QUERY_VERBS = frozenset({"list", "search", "find", "query", "browse", "filter"})
+DETAIL_READ_VERBS = frozenset(
+    {
+        "get",
+        "read",
+        "fetch",
+        "view",
+        "show",
+        "inspect",
+        "describe",
+        "count",
+        "check",
+        "lookup",
+        "download",
+        "head",
+        "stat",
+        "exists",
+        "diff",
+    }
+)
+GENERIC_GATEWAY_SERVERS = frozenset(
+    {"world", "apps", "mcp", "server", "default", "gateway", "hub"}
 )
 
 
@@ -318,11 +351,92 @@ class MCPClient:
         return {}
 
 
-def _extract_app_prefix(raw_tool_name: str) -> str:
-    parts = [p for p in re.split(r"[_.\-/]+", raw_tool_name.lower()) if p]
-    if len(parts) >= 2:
-        return parts[0]
-    return parts[0] if parts else "general"
+def _tokenize_tool_name(raw_tool_name: str) -> list[str]:
+    camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw_tool_name or "").lower()
+    return [p for p in re.split(r"[^a-z0-9]+", camel) if p]
+
+
+def _singularize_stem(word: str) -> str:
+    w = (word or "").strip().lower()
+    if len(w) > 4 and w.endswith("ies"):
+        return w[:-3] + "y"
+    if len(w) > 4 and w.endswith(("sses", "shes", "ches", "xes", "zes")):
+        return w[:-2]
+    if len(w) > 3 and w.endswith("s") and not w.endswith(("ss", "us", "is", "status")):
+        return w[:-1]
+    return w
+
+
+def _extract_app_prefix(raw_tool_name: str, server_name: str = "") -> str:
+    """Extracts verb-stripped domain prefix so `list_issues`/`send_email` never fragment into verbs."""
+    toks = _tokenize_tool_name(raw_tool_name)
+    srv_clean = re.sub(r"[^a-z0-9_-]", "", (server_name or "").lower())
+    if not toks:
+        return srv_clean or "general"
+    if len(toks) >= 2 and toks[0] not in ALL_CRUD_VERBS:
+        return toks[0]
+    if srv_clean and srv_clean not in GENERIC_GATEWAY_SERVERS:
+        return srv_clean
+    rem = list(toks)
+    while rem and rem[0] in ALL_CRUD_VERBS:
+        rem.pop(0)
+    if rem:
+        return _singularize_stem(rem[0])
+    return srv_clean or toks[0]
+
+
+def _cluster_server_domains(
+    srv_name: str,
+    raw_names: list[str],
+    *,
+    multi_server_topology: bool,
+) -> dict[str, str]:
+    """Assigns topology-aware domain labels to all tools on `srv_name` without hardcoding app names."""
+    srv_clean = re.sub(r"[^a-z0-9_-]", "", (srv_name or "mcp").lower()) or "mcp"
+    non_verb_First: dict[str, str] = {}
+    prefix_counts: dict[str, int] = {}
+    for rname in raw_names:
+        toks = _tokenize_tool_name(rname)
+        if len(toks) >= 2 and toks[0] not in ALL_CRUD_VERBS:
+            non_verb_First[rname] = toks[0]
+            prefix_counts[toks[0]] = prefix_counts.get(toks[0], 0) + 1
+
+    is_generic_gateway = srv_clean in GENERIC_GATEWAY_SERVERS
+    has_multi_app_prefixes = (
+        len([p for p, c in prefix_counts.items() if c >= 2]) >= 2
+        or (is_generic_gateway and len(prefix_counts) >= 1)
+    )
+
+    if (multi_server_topology or not is_generic_gateway) and not has_multi_app_prefixes:
+        return {rname: srv_clean for rname in raw_names}
+
+    assigned: dict[str, str] = {}
+    known_prefixes = set(prefix_counts)
+    for rname in raw_names:
+        if rname in non_verb_First:
+            assigned[rname] = non_verb_First[rname]
+            continue
+        toks = _tokenize_tool_name(rname)
+        rem = [t for t in toks if t not in ALL_CRUD_VERBS]
+        matched_existing = next(
+            (
+                p
+                for t in rem
+                for p in sorted(known_prefixes)
+                if _singularize_stem(t) == _singularize_stem(p)
+                or (len(p) >= 4 and p in _singularize_stem(t))
+            ),
+            None,
+        )
+        if matched_existing:
+            assigned[rname] = matched_existing
+        elif not is_generic_gateway:
+            assigned[rname] = srv_clean
+        elif rem:
+            assigned[rname] = _singularize_stem(rem[0])
+        else:
+            assigned[rname] = srv_clean
+    return assigned
 
 
 def _is_read_only_tool(raw_name: str, tool_def: dict[str, Any]) -> bool:
@@ -332,12 +446,158 @@ def _is_read_only_tool(raw_name: str, tool_def: dict[str, Any]) -> bool:
             return False
         if isinstance(annotations.get("readOnlyHint"), bool):
             return annotations["readOnlyHint"]
-    tokens = {t for t in re.split(r"[^a-z0-9]+", raw_name.lower()) if t}
-    if tokens & MUTATING_VERBS:
-        return False
-    if tokens & READ_ONLY_VERBS:
-        return True
+    toks = _tokenize_tool_name(raw_name)
+    for tok in toks:
+        if tok in READ_ONLY_VERBS:
+            return True
+        if tok in MUTATING_VERBS:
+            return False
     return False
+
+
+def _classify_tool_op_kind(
+    raw_name: str, input_schema: dict[str, Any], read_only: bool
+) -> str:
+    """Classifies an MCP tool into `'meta'`, `'list'`, `'detail'`, or `'write'`."""
+    if not read_only:
+        return "write"
+    toks = _tokenize_tool_name(raw_name)
+    req = input_schema.get("required") or []
+    verb = next((t for t in toks if t in ALL_CRUD_VERBS), toks[0] if toks else "")
+    if verb in SHALLOW_META_VERBS or (
+        raw_name.lower() in {"get_me", "get_profile", "whoami"} and not req
+    ):
+        return "meta"
+    if verb in LIST_QUERY_VERBS:
+        return "list"
+    if verb in DETAIL_READ_VERBS:
+        if (
+            verb in {"get", "read", "fetch"}
+            and not req
+            and toks
+            and toks[-1].endswith("s")
+            and not toks[-1].endswith(("status", "details", "stats"))
+        ):
+            return "list"
+        return "detail"
+    return "detail" if req else "list"
+
+
+def _expected_prop_types(prop_schema: Any) -> set[str]:
+    if not isinstance(prop_schema, dict):
+        return set()
+    found: set[str] = set()
+    raw_t = prop_schema.get("type")
+    if isinstance(raw_t, str):
+        found.add(raw_t)
+    elif isinstance(raw_t, list):
+        found.update(t for t in raw_t if isinstance(t, str))
+    for key in ("anyOf", "oneOf"):
+        variants = prop_schema.get(key)
+        if isinstance(variants, list):
+            for v in variants:
+                if isinstance(v, dict) and isinstance(v.get("type"), str):
+                    found.add(v["type"])
+    return found
+
+
+def _format_compact_schema_hint(schema: dict[str, Any]) -> str:
+    props = schema.get("properties") or {}
+    if not isinstance(props, dict) or not props:
+        return "(no parameters)"
+    req_set = {r for r in (schema.get("required") or []) if isinstance(r, str)}
+    ordered = [k for k in props if k in req_set] + [
+        k for k in props if k not in req_set
+    ]
+    parts: list[str] = []
+    for k in ordered[:20]:
+        ps = props.get(k) if isinstance(props.get(k), dict) else {}
+        types_set = sorted(t for t in _expected_prop_types(ps) if t != "null")
+        t_label = "|".join(types_set) if types_set else str(ps.get("type") or "any")
+        enum_vals = ps.get("enum")
+        if isinstance(enum_vals, list) and 0 < len(enum_vals) <= 6:
+            t_label += "[" + "|".join(str(v) for v in enum_vals) + "]"
+        star = "*" if k in req_set else ""
+        parts.append(f"{k}:{t_label}{star}")
+    if len(ordered) > 20:
+        parts.append(f"...+{len(ordered) - 20} more")
+    return ", ".join(parts)
+
+
+def _is_non_empty_list_payload(
+    result: dict[str, Any], text_parts: list[str]
+) -> bool:
+    """Deterministically detects whether a `LIST_QUERY` MCP result returned `>= 1` item."""
+    structured = result.get("structuredContent")
+    if isinstance(structured, list):
+        return len(structured) > 0
+    if isinstance(structured, dict):
+        list_vals = [v for v in structured.values() if isinstance(v, list)]
+        if list_vals:
+            return any(len(v) > 0 for v in list_vals)
+        for count_key in ("total", "count", "totalCount", "total_count"):
+            if isinstance(structured.get(count_key), int):
+                return int(structured[count_key]) > 0
+
+    joined = "\n".join(text_parts).strip()
+    if not joined or joined == "(no text content)":
+        return False
+    try:
+        parsed = json.loads(joined)
+        if isinstance(parsed, list):
+            return len(parsed) > 0
+        if isinstance(parsed, dict):
+            list_vals = [v for v in parsed.values() if isinstance(v, list)]
+            if list_vals:
+                return any(len(v) > 0 for v in list_vals)
+            for count_key in ("total", "count", "totalCount", "total_count"):
+                if isinstance(parsed.get(count_key), int):
+                    return int(parsed[count_key]) > 0
+    except (ValueError, TypeError):
+        pass
+
+    low = joined.lower()
+    if low in {"[]", "{}", "none", "null"}:
+        return False
+    if re.search(
+        r"\b(?:0\s+(?:items?|results?|messages?|emails?|issues?|tickets?|events?|records?|channels?|rows?)"
+        r"|no\s+(?:items?|results?|messages?|emails?|issues?|tickets?|events?|records?|matching))\b",
+        low,
+    ):
+        return False
+    return True
+
+
+def _summarize_mutated_entity(raw_name: str, args_dict: dict[str, Any]) -> str:
+    priority_keys = (
+        "id",
+        "issue_id",
+        "case_id",
+        "ticket_id",
+        "message_id",
+        "thread_id",
+        "event_id",
+        "channel_id",
+        "channel",
+        "project_id",
+        "key",
+        "number",
+        "slug",
+        "path",
+        "to",
+        "subject",
+        "title",
+        "name",
+    )
+    for k in priority_keys:
+        if k in args_dict and args_dict[k] not in (None, ""):
+            val_s = str(args_dict[k]).strip()
+            if val_s:
+                return f"{raw_name}({k}={val_s[:40]})"
+    for k, v in args_dict.items():
+        if isinstance(v, (str, int)) and str(v).strip():
+            return f"{raw_name}({k}={str(v).strip()[:32]})"
+    return raw_name
 
 
 def _sanitize_input_schema(schema: Any) -> dict[str, Any]:
@@ -445,11 +705,160 @@ def _format_single_tool_entry(
 
 
 @dataclass
+class NamespaceState:
+    """Topological per-namespace read/write state & read-back verification ledger."""
+
+    namespace: str
+    read_tools: list[str] = field(default_factory=list)
+    list_tools: list[str] = field(default_factory=list)
+    detail_tools: list[str] = field(default_factory=list)
+    write_tools: list[str] = field(default_factory=list)
+    schema_searches: int = 0
+    list_calls_ok: int = 0
+    non_empty_lists: int = 0
+    detail_reads_ok: int = 0
+    write_calls_ok: int = 0
+    write_errors: int = 0
+    last_read_seq: int = 0
+    last_write_seq: int = 0
+    mutated_entities: list[str] = field(default_factory=list)
+
+    @property
+    def is_stateful(self) -> bool:
+        return bool(self.write_tools) or (
+            bool(self.list_tools) and bool(self.detail_tools)
+        )
+
+    @property
+    def dirty_unverified(self) -> bool:
+        return (
+            self.write_calls_ok > 0
+            and bool(self.read_tools)
+            and self.last_read_seq < self.last_write_seq
+        )
+
+
+def evaluate_pre_completion_gate(
+    namespaces_or_supervisor: dict[str, NamespaceState] | "MCPSupervisor",
+    register_mcp_items: list[dict[str, Any]] | None = None,
+    acknowledged_readonly: set[str] | None = None,
+    *,
+    include_zero_write_hold: bool = False,
+) -> tuple[bool, str]:
+    """Deterministic World-MCP pre-completion checklist returning `(ok, markdown_message)`."""
+    if isinstance(namespaces_or_supervisor, MCPSupervisor):
+        namespaces = namespaces_or_supervisor.namespaces
+        ack_ro = (
+            acknowledged_readonly
+            if acknowledged_readonly is not None
+            else namespaces_or_supervisor.acknowledged_readonly
+        )
+    else:
+        namespaces = namespaces_or_supervisor
+        ack_ro = acknowledged_readonly or set()
+
+    hard_blocks: list[str] = []
+    soft_confirm: list[str] = []
+    rows: list[str] = [
+        "| Namespace | Tools (R/W) | List/Detail Reads | Writes OK (Err) | Read-Back | Gate Status |",
+        "|---|---:|---:|---:|---|---|",
+    ]
+
+    for ns_key, st in sorted(namespaces.items()):
+        if not st.is_stateful:
+            continue
+        reads_total = st.list_calls_ok + st.detail_reads_ok
+        raw_state = (
+            "VERIFIED"
+            if (st.write_calls_ok > 0 and not st.dirty_unverified)
+            else ("DIRTY_UNREAD" if st.dirty_unverified else "N/A")
+        )
+        status = "PASS"
+        if st.write_errors > 0 and st.write_calls_ok == 0:
+            status = "BLOCK: FAILED_WRITE_UNRESOLVED"
+            hard_blocks.append(
+                f"- [{ns_key}] {st.write_errors} mutating call(s) failed with 0 successes; "
+                "fix argument schema/types and re-execute."
+            )
+        elif st.dirty_unverified:
+            status = "BLOCK: MISSING_READBACK"
+            recent_ent = ", ".join(st.mutated_entities[-2:]) or "state"
+            sample_ro = st.detail_tools[0] if st.detail_tools else st.read_tools[0]
+            hard_blocks.append(
+                f"- [{ns_key}] Mutated ({recent_ent}) at seq={st.last_write_seq} without "
+                f"subsequent read-back verification (`{sample_ro}`)."
+            )
+        elif st.read_tools and reads_total == 0:
+            status = "BLOCK: UNREAD_CHANNEL"
+            samples = ", ".join((st.list_tools[:2] or st.read_tools[:2]))
+            hard_blocks.append(
+                f"- [{ns_key}] Zero data reads executed. Sweep via `{samples}` for addenda, "
+                "RFIs, review comments, or operational instructions."
+            )
+        elif (
+            st.non_empty_lists > 0
+            and st.detail_tools
+            and st.detail_reads_ok == 0
+        ):
+            status = "BLOCK: SHALLOW_LIST_ONLY"
+            hard_blocks.append(
+                f"- [{ns_key}] Listed non-empty records without reading item details "
+                f"(`{st.detail_tools[0]}`). Open relevant thread/ticket/item bodies."
+            )
+        elif (
+            include_zero_write_hold
+            and st.write_tools
+            and reads_total > 0
+            and st.write_calls_ok == 0
+            and ns_key not in ack_ro
+        ):
+            status = "HOLD: CONFIRM_ZERO_WRITES"
+            soft_confirm.append(
+                f"- [{ns_key}] Read {reads_total}x across {len(st.write_tools)} write-capable "
+                f"tools with 0 mutations. Execute required `{st.write_tools[0]}` mutation OR "
+                f"pass `{ns_key}` in `readonly_namespaces`."
+            )
+        rows.append(
+            f"| `{ns_key}` | {len(st.read_tools)}/{len(st.write_tools)} "
+            f"| {st.list_calls_ok}/{st.detail_reads_ok} | {st.write_calls_ok} ({st.write_errors}) "
+            f"| {raw_state} | **{status}** |"
+        )
+
+    for req in register_mcp_items or []:
+        if isinstance(req, dict) and not req.get("passed"):
+            hard_blocks.append(
+                f"- [REGISTER {req.get('id', 'MCP')}] Unsatisfied `mcp_action`: "
+                f"{req.get('description', '')}"
+            )
+
+    if not hard_blocks and not soft_confirm:
+        return True, "\n".join(rows)
+
+    checklist = (
+        "WORLD-MCP PRE-COMPLETION GATE INTERCEPTED `done`:\n\n"
+        + "\n".join(rows)
+        + (
+            "\n\nMANDATORY FIXES BEFORE FINISHING:\n" + "\n".join(hard_blocks)
+            if hard_blocks
+            else ""
+        )
+        + (
+            "\n\nONE-TIME WRITE CONFIRMATION:\n" + "\n".join(soft_confirm)
+            if soft_confirm
+            else ""
+        )
+    )
+    return False, checklist
+
+
+@dataclass
 class _ToolRecord:
     qual_name: str
     server_name: str
     raw_name: str
     app_prefix: str
+    namespace: str
+    op_kind: str
     description: str
     input_schema: dict[str, Any]
     read_only: bool
@@ -463,31 +872,54 @@ class MCPSupervisor:
         self.session = session
         self.clients: dict[str, MCPClient] = {}
         self.tools: dict[str, _ToolRecord] = {}
+        self.namespaces: dict[str, NamespaceState] = {}
+        self.acknowledged_readonly: set[str] = set()
         self._unprefixed_index: dict[str, list[str]] = {}
         self.catalog_mode: bool = False
         self.mutation_log: list[dict[str, Any]] = []
         self._direct_openai_tools: list[dict[str, Any]] = []
+        self._call_seq: int = 0
 
     @property
     def has_tools(self) -> bool:
         return bool(self.tools)
 
+    @property
+    def last_write_seq(self) -> int:
+        return max(
+            (st.last_write_seq for st in self.namespaces.values()),
+            default=0,
+        )
+
+    def acknowledge_readonly(self, namespaces: Any) -> None:
+        if isinstance(namespaces, (list, tuple, set)):
+            for item in namespaces:
+                if isinstance(item, str) and item.strip():
+                    self.acknowledged_readonly.add(item.strip())
+
     async def start_all(
         self, retries: int = 3, base_backoff: float = 0.25
     ) -> None:
-        """Connects to all configured MCP servers with retries and determines mode."""
+        """Connects to all configured MCP servers with retries and builds namespace topology."""
         self.clients.clear()
         self.tools.clear()
+        self.namespaces.clear()
         self._unprefixed_index.clear()
         self._direct_openai_tools = []
         self.catalog_mode = False
 
         max_attempts = max(1, int(retries))
-        for spec in self.session.mcp_servers:
+        valid_specs = [
+            s
+            for s in self.session.mcp_servers
+            if isinstance(s, dict) and str(s.get("url") or "").strip()
+        ]
+        multi_srv = len(valid_specs) >= 2
+        discovered_by_server: list[tuple[str, MCPClient, list[dict[str, Any]]]] = []
+
+        for spec in valid_specs:
             srv_name = str(spec.get("name") or "mcp")
             srv_url = str(spec.get("url") or "")
-            if not srv_url:
-                continue
             client = MCPClient(self.session, srv_url, name=srv_name)
             self.clients[srv_name] = client
 
@@ -510,6 +942,26 @@ class MCPSupervisor:
                 )
                 continue
 
+            discovered_by_server.append((srv_name, client, discovered))
+            await self.session.log(
+                f"MCP server {srv_name!r}: connected ({len(discovered)} tools)"
+            )
+
+        # Resolve per-server domain labels and detect cross-server domain collisions
+        server_domain_maps: dict[str, dict[str, str]] = {}
+        domain_owners: dict[str, set[str]] = {}
+        for srv_name, _client, discovered in discovered_by_server:
+            dmap = _cluster_server_domains(
+                srv_name,
+                [t["name"] for t in discovered],
+                multi_server_topology=multi_srv,
+            )
+            server_domain_maps[srv_name] = dmap
+            for dom in set(dmap.values()):
+                domain_owners.setdefault(dom, set()).add(srv_name)
+
+        for srv_name, client, discovered in discovered_by_server:
+            dmap = server_domain_maps[srv_name]
             for t in discovered:
                 raw_name = t["name"]
                 safe_qual = re.sub(
@@ -524,14 +976,29 @@ class MCPSupervisor:
                     safe_qual = f"{base[: 64 - len(suffix)]}{suffix}"
                     n += 1
 
+                domain = dmap.get(raw_name) or _extract_app_prefix(
+                    raw_name, srv_name
+                )
+                ns_key = (
+                    f"{srv_name}:{domain}"
+                    if len(domain_owners.get(domain, set())) > 1
+                    and domain != srv_name.lower()
+                    else domain
+                )
+                clean_schema = _sanitize_input_schema(t.get("inputSchema"))
+                ro = _is_read_only_tool(raw_name, t)
+                op_kind = _classify_tool_op_kind(raw_name, clean_schema, ro)
+
                 rec = _ToolRecord(
                     qual_name=safe_qual,
                     server_name=srv_name,
                     raw_name=raw_name,
-                    app_prefix=_extract_app_prefix(raw_name),
+                    app_prefix=domain,
+                    namespace=ns_key,
+                    op_kind=op_kind,
                     description=str(t.get("description") or ""),
-                    input_schema=_sanitize_input_schema(t.get("inputSchema")),
-                    read_only=_is_read_only_tool(raw_name, t),
+                    input_schema=clean_schema,
+                    read_only=ro,
                     client=client,
                 )
                 self.tools[safe_qual] = rec
@@ -539,9 +1006,17 @@ class MCPSupervisor:
                     safe_qual
                 )
 
-            await self.session.log(
-                f"MCP server {srv_name!r}: connected ({len(discovered)} tools)"
-            )
+                ns_state = self.namespaces.setdefault(
+                    ns_key, NamespaceState(namespace=ns_key)
+                )
+                if op_kind == "write":
+                    ns_state.write_tools.append(safe_qual)
+                elif op_kind == "list":
+                    ns_state.read_tools.append(safe_qual)
+                    ns_state.list_tools.append(safe_qual)
+                elif op_kind == "detail":
+                    ns_state.read_tools.append(safe_qual)
+                    ns_state.detail_tools.append(safe_qual)
 
         if not self.tools:
             return
@@ -784,6 +1259,10 @@ class MCPSupervisor:
 
         start_num = safe_offset + 1
         end_num = safe_offset + len(blocks)
+        for _sc, _qn, matched_rec in page_slice[: len(blocks)]:
+            st_ns = self.namespaces.get(matched_rec.namespace)
+            if st_ns is not None:
+                st_ns.schema_searches += 1
         header = f"Showing {start_num}-{end_num} of {total} matching tools for {q_raw or '*'!r}:\n\n"
         footer = (
             f"\n\n[More tools match: call mcp_search(query={q_raw!r}, limit={safe_limit}, offset={end_num})]"
@@ -828,40 +1307,177 @@ class MCPSupervisor:
             f"error: unknown MCP tool {clean!r}. Use mcp_search to discover valid tool names.",
         )
 
+    def coerce_and_validate_arguments(
+        self, rec: _ToolRecord, arguments: Any
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Parses stringified JSON dicts, losslessly coerces scalar types, and checks required keys."""
+        sig = _format_compact_schema_hint(rec.input_schema)
+        if arguments is None:
+            args_dict: dict[str, Any] = {}
+        elif isinstance(arguments, str):
+            stripped = arguments.strip()
+            if not stripped:
+                args_dict = {}
+            else:
+                parsed = coerce_tool_args(stripped)
+                if not isinstance(parsed, dict):
+                    return (
+                        None,
+                        f"error: arguments for {rec.qual_name!r} must be a JSON object (dict), "
+                        f"got unparseable string. Expected schema: {{{sig}}}",
+                    )
+                args_dict = dict(parsed)
+        elif isinstance(arguments, dict):
+            args_dict = dict(arguments)
+        else:
+            return (
+                None,
+                f"error: arguments must be a JSON object (dict), got "
+                f"{type(arguments).__name__}. Expected schema: {{{sig}}}",
+            )
+
+        props = rec.input_schema.get("properties") or {}
+        if isinstance(props, dict):
+            for k, val in list(args_dict.items()):
+                ps = props.get(k)
+                expected_types = _expected_prop_types(ps)
+                if not expected_types or "string" in expected_types:
+                    continue
+                if "integer" in expected_types and isinstance(val, str):
+                    s = val.strip()
+                    if re.fullmatch(r"[+-]?\d+", s):
+                        args_dict[k] = int(s)
+                elif "number" in expected_types and isinstance(val, str):
+                    s = val.strip()
+                    try:
+                        fv = float(s)
+                        if math.isfinite(fv):
+                            args_dict[k] = fv
+                    except ValueError:
+                        pass
+                elif "boolean" in expected_types and isinstance(val, str):
+                    s = val.strip().lower()
+                    if s in ("true", "false"):
+                        args_dict[k] = s == "true"
+                elif (
+                    "array" in expected_types
+                    and isinstance(val, str)
+                    and val.strip().startswith("[")
+                ):
+                    try:
+                        av = json.loads(val.strip())
+                        if isinstance(av, list):
+                            args_dict[k] = av
+                    except ValueError:
+                        pass
+                elif (
+                    "object" in expected_types
+                    and isinstance(val, str)
+                    and val.strip().startswith("{")
+                ):
+                    ov = coerce_tool_args(val.strip())
+                    if isinstance(ov, dict):
+                        args_dict[k] = ov
+
+        req_keys = [
+            r
+            for r in (rec.input_schema.get("required") or [])
+            if isinstance(r, str)
+        ]
+        missing = [r for r in req_keys if r not in args_dict]
+        unexpected = (
+            [k for k in args_dict if k not in props]
+            if rec.input_schema.get("additionalProperties") is False and props
+            else []
+        )
+        if missing or unexpected:
+            details: list[str] = []
+            if missing:
+                details.append(f"missing={missing}")
+            if unexpected:
+                details.append(f"unexpected={unexpected}")
+            return (
+                None,
+                f"error: schema mismatch for MCP tool {rec.qual_name!r} "
+                f"({', '.join(details)}). Expected: {{{sig}}}",
+            )
+        return args_dict, None
+
+    def evaluate_pre_completion_gate(
+        self,
+        *,
+        register_mcp_items: list[dict[str, Any]] | None = None,
+        acknowledged_readonly: set[str] | None = None,
+        include_zero_write_hold: bool = False,
+    ) -> tuple[bool, str]:
+        """Evaluates topological World-MCP pre-completion invariants on active namespaces."""
+        return evaluate_pre_completion_gate(
+            self,
+            register_mcp_items=register_mcp_items,
+            acknowledged_readonly=acknowledged_readonly,
+            include_zero_write_hold=include_zero_write_hold,
+        )
+
+    def compact_namespace_summary(self) -> str:
+        """Returns a 1-line namespace coverage ledger for `ContextCompactor` handoff."""
+        if not self.namespaces:
+            return ""
+        parts: list[str] = []
+        for ns_key, st in sorted(self.namespaces.items()):
+            if not st.is_stateful:
+                continue
+            r_cnt = st.list_calls_ok + st.detail_reads_ok
+            parts.append(
+                f"{ns_key}(reads={r_cnt}, writes={st.write_calls_ok}, "
+                f"dirty={st.dirty_unverified})"
+            )
+        return (
+            "MCP Namespace State: " + ", ".join(parts) if parts else ""
+        )
+
+    def challenger_telemetry_summary(self) -> str:
+        """Combines static directory summary + live namespace audit matrix for Gate 2 Challenger."""
+        base = self.directory_summary()
+        if not base or not self.namespaces:
+            return base
+        _ok, matrix = self.evaluate_pre_completion_gate()
+        mut_lines = [
+            f"  - seq={m.get('seq', '?')} {m.get('tool')}({json.dumps(m.get('arguments', {}), ensure_ascii=False)[:140]})"
+            for m in self.mutation_log[-15:]
+        ]
+        mut_block = (
+            "\nExecuted MCP Mutations:\n" + "\n".join(mut_lines)
+            if mut_lines
+            else "\nExecuted MCP Mutations: (none)"
+        )
+        return f"{base}\n\n[Live MCP Namespace Execution Matrix]\n{matrix}{mut_block}"
+
     async def mcp_call(
         self, tool: str, arguments: Any = None
     ) -> str | list[dict[str, Any]]:
-        """Calls an MCP tool, preserving text + `structuredContent` + images, and logs mutations."""
+        """Calls an MCP tool with schema scalar coercion, compact error hints, and namespace telemetry."""
         rec, err = self._resolve_tool(tool)
         if err or rec is None:
             return err or f"error: unknown MCP tool {tool!r}"
 
-        if arguments is None:
-            args_dict: dict[str, Any] = {}
-        elif isinstance(arguments, dict):
-            args_dict = arguments
-        else:
-            return (
-                "error: arguments must be a JSON object (dict), got "
-                f"{type(arguments).__name__}"
-            )
+        ns_state = self.namespaces.get(rec.namespace)
+        args_dict, val_err = self.coerce_and_validate_arguments(rec, arguments)
+        if val_err is not None or args_dict is None:
+            if ns_state is not None and not rec.read_only:
+                ns_state.write_errors += 1
+            return val_err or f"error: invalid arguments for {rec.qual_name!r}"
 
+        sig_hint = _format_compact_schema_hint(rec.input_schema)
         try:
             result = await rec.client.call_tool(rec.raw_name, args_dict)
         except (MCPError, TaskError) as exc:
-            return f"error: {exc}"
+            if ns_state is not None and not rec.read_only:
+                ns_state.write_errors += 1
+            return f"error: {exc} [Expected schema for {rec.qual_name}: {{{sig_hint}}}]"
 
         is_error = bool(result.get("isError"))
-        if not is_error and not rec.read_only:
-            self.mutation_log.append(
-                {
-                    "tool": rec.qual_name,
-                    "server": rec.server_name,
-                    "raw_tool": rec.raw_name,
-                    "arguments": copy.deepcopy(args_dict),
-                    "timestamp": time.monotonic(),
-                }
-            )
+        self._call_seq += 1
+        seq = self._call_seq
 
         text_parts: list[str] = []
         image_blocks: list[dict[str, Any]] = []
@@ -915,6 +1531,38 @@ class MCPSupervisor:
             if sc_text.strip() != joined_so_far:
                 text_parts.append(f"[structuredContent]\n{sc_text}")
 
+        if is_error:
+            if ns_state is not None and not rec.read_only:
+                ns_state.write_errors += 1
+        else:
+            if not rec.read_only:
+                self.mutation_log.append(
+                    {
+                        "seq": seq,
+                        "tool": rec.qual_name,
+                        "namespace": rec.namespace,
+                        "server": rec.server_name,
+                        "raw_tool": rec.raw_name,
+                        "arguments": copy.deepcopy(args_dict),
+                        "timestamp": time.monotonic(),
+                    }
+                )
+            if ns_state is not None:
+                if rec.op_kind == "write":
+                    ns_state.write_calls_ok += 1
+                    ns_state.last_write_seq = seq
+                    ns_state.mutated_entities.append(
+                        _summarize_mutated_entity(rec.raw_name, args_dict)
+                    )
+                elif rec.op_kind == "list":
+                    ns_state.list_calls_ok += 1
+                    ns_state.last_read_seq = seq
+                    if _is_non_empty_list_payload(result, text_parts):
+                        ns_state.non_empty_lists += 1
+                elif rec.op_kind == "detail":
+                    ns_state.detail_reads_ok += 1
+                    ns_state.last_read_seq = seq
+
         body = "\n".join(text_parts) if text_parts else "(no text content)"
         if len(body) > CALL_MAX_TEXT_CHARS:
             head_n = CALL_MAX_TEXT_CHARS * 2 // 3
@@ -925,7 +1573,7 @@ class MCPSupervisor:
                 f"{body[-tail_n:]}"
             )
         if is_error:
-            body = f"error: {body}"
+            body = f"error: {body} [Expected schema for {rec.qual_name}: {{{sig_hint}}}]"
 
         if image_blocks:
             return [{"type": "text", "text": body}, *image_blocks]

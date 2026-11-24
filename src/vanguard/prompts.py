@@ -129,12 +129,29 @@ THINKING_EXHAUSTED_NUDGE: str = (
     "`/tmp/_vanguard/`) or structured engineering output."
 )
 
+COMMIT_FINAL_SUMMARY_DESCRIPTION: str = (
+    "Record a complete, citation-backed candidate final engineering summary with "
+    "(1) a single committed PE disposition/answer (zero 'if X use A, else B' scattergunning; "
+    "list non-chosen options under rejected candidates with exact disqualifying margin/cost), "
+    "(2) governing sources vs excluded superseded/distractor files explicitly tagged "
+    "`[SUPERSEDED - EXCLUDED]`, (3) exact code edition/section/equation citations, "
+    "(4) dual-unit quantities (`US Customary + SI` plus discrete nominal/catalog selection), "
+    "and (5) verified deliverable paths plus World-MCP mutation receipts (tool, record/ticket/message "
+    "ID, state transition, and read-back verification)."
+)
+
 WRAP_UP_PROMPT: str = (
     "URGENT DEADLINE WRAP-UP NOTICE: Remaining wall-clock budget is critically low. "
     "Immediately stop open-ended exploration and emit your final, self-contained, "
-    "authoritative engineering response with exact verified numbers, governing code clauses, "
-    "created deliverable paths, completed World MCP actions, and a single unambiguous "
-    "engineering conclusion (zero scattergunning)."
+    "authoritative engineering response structured with: "
+    "(1) a single unambiguous PE sign-off conclusion (zero conditional 'if/else' scattergunning; "
+    "tabulate any rejected options with their disqualifying margin or cost penalty), "
+    "(2) governing authority sources vs excluded older revisions/distractors explicitly tagged "
+    "`[SUPERSEDED - EXCLUDED]`, "
+    "(3) exact governing code editions, clauses, and verified margins, "
+    "(4) exact dual-unit quantities (`US Customary + SI` alongside discrete catalog/nominal selections), "
+    "and (5) created deliverable paths plus completed World-MCP mutation receipts (tool name, "
+    "target ticket/thread/record ID, new status, and read-back confirmation)."
 )
 
 DELIVERABLE_CHECKPOINT_NUDGE: str = (

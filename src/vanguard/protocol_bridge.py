@@ -18,13 +18,16 @@ Implements:
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 import contextlib
+import difflib
 import itertools
 import json
 import math
 import os
+from pathlib import Path
 import posixpath
 import signal
 import sys
@@ -104,7 +107,7 @@ def estimate_call_cost_usd(
     output_tokens: int = 0,
     cache_read_tokens: int = 0,
 ) -> float:
-    """Estimates Vertex AI USD spend for one LLM call (including >200k tier cliffs)."""
+    """Estimates Vertex AI / AI Studio USD spend for one LLM call."""
     in_tok = nonneg_token_int(input_tokens)
     out_tok = nonneg_token_int(output_tokens)
     cached = min(in_tok, nonneg_token_int(cache_read_tokens))
@@ -114,15 +117,31 @@ def estimate_call_cost_usd(
     if "claude" in ident:
         in_rate, cache_rate, out_rate = 4.00, 0.40, 20.00
     elif "flash-lite" in ident or "lite" in ident:
-        in_rate, cache_rate, out_rate = 0.10, 0.025, 0.40
+        in_rate, cache_rate, out_rate = 0.10, 0.01, 0.40
     elif "gemini-3.8-flash" in ident or "flash" in ident:
-        in_rate, cache_rate, out_rate = 1.50, 0.15, 7.50
-    elif "gemini" in ident:
-        # Gemini 4 Argon / 3.1 Pro: >200k context doubles input & output pricing
+        in_rate, cache_rate, out_rate = 0.50, 0.05, 3.00
+    elif "3.1-pro" in ident or "gemini-3.1" in ident:
         tier_mult = 2.0 if in_tok > 200_000 else 1.0
-        in_rate = 2.00 * tier_mult
-        cache_rate = 0.10 * tier_mult
+        in_rate = 1.25 * tier_mult
+        cache_rate = 0.125 * tier_mult
         out_rate = 10.00 * tier_mult
+    elif "neon" in ident:
+        in_rate, cache_rate, out_rate = 3.00, 0.15, 15.00
+    elif "hydrogen" in ident:
+        in_rate, cache_rate, out_rate = 1.50, 0.075, 7.50
+    elif "carbon" in ident or "argon" in ident or "gemini" in ident:
+        tier_mult = 2.0 if in_tok > 200_000 else 1.0
+        is_standard = (
+            os.environ.get("ARGON_PRICING_TIER", "").strip().lower() == "standard"
+        )
+        if is_standard:
+            in_rate = 4.00 * tier_mult
+            cache_rate = 0.20 * tier_mult
+            out_rate = 20.00 * tier_mult
+        else:
+            in_rate = 2.00 * tier_mult
+            cache_rate = 0.10 * tier_mult
+            out_rate = 10.00 * tier_mult
     elif "glm" in ident:
         in_rate, cache_rate, out_rate = 1.40, 0.28, 4.40
     elif "gemma" in ident:
@@ -578,6 +597,275 @@ class Session:
             )
 
 
+def _closest_numbered_window(
+    src_lines: list[str],
+    old_text: str,
+    *,
+    window_lines: int = 25,
+) -> tuple[int, int, str]:
+    """Finds the closest ~25-line window in `src_lines` to `old_text` via `difflib`."""
+    if not src_lines:
+        return 0, 0, "(empty file)"
+    old_lines = old_text.splitlines() or [old_text]
+    win = max(1, min(len(src_lines), len(old_lines)))
+    norm_old = "\n".join(ln.strip() for ln in old_lines)
+
+    best_i = 0
+    best_r = -1.0
+    max_start = max(1, len(src_lines) - win + 1)
+    step = 1 if len(src_lines) <= 400 else max(1, win // 2)
+    for i in range(0, max_start, step):
+        cand = "\n".join(ln.strip() for ln in src_lines[i : i + win])
+        r = difflib.SequenceMatcher(None, norm_old, cand).ratio()
+        if r > best_r:
+            best_r = r
+            best_i = i
+
+    if step > 1:
+        lo_ref = max(0, best_i - step)
+        hi_ref = min(max_start, best_i + step + 1)
+        for i in range(lo_ref, hi_ref):
+            cand = "\n".join(ln.strip() for ln in src_lines[i : i + win])
+            r = difflib.SequenceMatcher(None, norm_old, cand).ratio()
+            if r > best_r:
+                best_r = r
+                best_i = i
+
+    pad_before = max(4, (window_lines - win) // 2)
+    lo = max(0, best_i - pad_before)
+    hi = min(len(src_lines), max(lo + window_lines, best_i + win + 6))
+    if hi - lo > window_lines + 8:
+        hi = min(len(src_lines), lo + window_lines + 8)
+    snippet = "\n".join(
+        f"L{idx + 1}: {src_lines[idx].rstrip(chr(13) + chr(10))}"
+        for idx in range(lo, hi)
+    )
+    return lo + 1, hi, snippet
+
+
+def _reindent_replacement_block(
+    new_text: str,
+    delta_spaces: int,
+) -> str | None:
+    """Shifts non-empty lines in `new_text` by `delta_spaces` when cleanly aligned."""
+    if delta_spaces == 0:
+        return new_text
+    lines = new_text.splitlines(keepends=True)
+    if not lines:
+        return new_text
+    if delta_spaces < 0:
+        need = -delta_spaces
+        for ln in lines:
+            if ln.strip() and not ln.startswith(" " * need):
+                return None
+        return "".join(
+            (ln[need:] if ln.strip() else ln) for ln in lines
+        )
+    pad = " " * delta_spaces
+    return "".join((pad + ln if ln.strip() else ln) for ln in lines)
+
+
+def _check_python_syntax_if_py(
+    path_label: str, updated_text: str
+) -> str | None:
+    """Returns an actionable error message if `path_label` is `.py` and fails `ast.parse`."""
+    if not path_label.lower().endswith(".py"):
+        return None
+    try:
+        ast.parse(updated_text.replace("\r\n", "\n"))
+        return None
+    except SyntaxError as exc:
+        return (
+            f"error: rejected edit_file on {path_label}: introduced Python "
+            f"SyntaxError at line {exc.lineno}: {exc.msg}"
+        )
+
+
+def _apply_safe_edit_text(
+    current: str,
+    safe_old: str,
+    safe_new: str,
+    *,
+    path_label: str,
+    replace_all: bool = False,
+) -> tuple[bool, str, str | None]:
+    """Pure edit engine: exact -> CRLF -> indent-normalized fallback + `.py` AST check + difflib echo."""
+    plain_lines = current.replace("\r\n", "\n").splitlines()
+
+    exact_count = current.count(safe_old)
+    if exact_count > 1 and not replace_all:
+        lo_n, hi_n, snippet = _closest_numbered_window(plain_lines, safe_old)
+        return (
+            False,
+            f"error: old_text occurs {exact_count} times in {path_label}; "
+            f"add surrounding lines for uniqueness or set replace_all=True.\n"
+            f"Closest lines L{lo_n}-L{hi_n}:\n{snippet}",
+            None,
+        )
+    if exact_count >= 1:
+        updated = (
+            current.replace(safe_old, safe_new)
+            if replace_all
+            else current.replace(safe_old, safe_new, 1)
+        )
+        syn_err = _check_python_syntax_if_py(path_label, updated)
+        if syn_err is not None:
+            return False, syn_err, None
+        replaced = exact_count if replace_all else 1
+        return True, f"Replaced {replaced} occurrence(s) in {path_label}", updated
+
+    # CRLF-normalized fallback when mismatch is strictly `\r\n` vs `\n`
+    norm_current = current.replace("\r\n", "\n")
+    norm_old = safe_old.replace("\r\n", "\n")
+    norm_new = safe_new.replace("\r\n", "\n")
+    norm_count = norm_current.count(norm_old)
+    if norm_count > 1 and not replace_all:
+        lo_n, hi_n, snippet = _closest_numbered_window(plain_lines, norm_old)
+        return (
+            False,
+            f"error: old_text occurs {norm_count} times in {path_label} "
+            f"(after CRLF normalization); add context or set replace_all=True.\n"
+            f"Closest lines L{lo_n}-L{hi_n}:\n{snippet}",
+            None,
+        )
+    if norm_count >= 1:
+        crlf_old = norm_old.replace("\n", "\r\n")
+        if current.count(crlf_old) == norm_count:
+            crlf_new = norm_new.replace("\n", "\r\n")
+            updated = (
+                current.replace(crlf_old, crlf_new)
+                if replace_all
+                else current.replace(crlf_old, crlf_new, 1)
+            )
+        else:
+            predominantly_crlf = current.count("\r\n") > (
+                norm_current.count("\n") / 2
+            )
+            updated_norm = (
+                norm_current.replace(norm_old, norm_new)
+                if replace_all
+                else norm_current.replace(norm_old, norm_new, 1)
+            )
+            updated = (
+                updated_norm.replace("\n", "\r\n")
+                if predominantly_crlf
+                else updated_norm
+            )
+        syn_err = _check_python_syntax_if_py(path_label, updated)
+        if syn_err is not None:
+            return False, syn_err, None
+        replaced = norm_count if replace_all else 1
+        return (
+            True,
+            f"Replaced {replaced} occurrence(s) in {path_label} (CRLF-normalized)",
+            updated,
+        )
+
+    # Unique line-trimmed non-empty sequence fallback (rescues sliding-window indent drift)
+    src_lines = norm_current.splitlines(keepends=True)
+    pat_lines = [ln.strip() for ln in norm_old.splitlines() if ln.strip()]
+    matches: list[tuple[int, int]] = []
+    if pat_lines and not replace_all:
+        for i in range(len(src_lines)):
+            if src_lines[i].strip() != pat_lines[0]:
+                continue
+            j = i
+            k = 0
+            while j < len(src_lines) and k < len(pat_lines):
+                stripped_j = src_lines[j].strip()
+                if stripped_j:
+                    if stripped_j != pat_lines[k]:
+                        break
+                    k += 1
+                j += 1
+            if k == len(pat_lines):
+                matches.append((i, j))
+
+    if len(matches) != 1:
+        lo_n, hi_n, snippet = _closest_numbered_window(plain_lines, norm_old)
+        reason = f"found 0 exact / {len(matches)} whitespace-normalized matches"
+        return (
+            False,
+            f"error: old_text was not found in {path_label} ({reason}). "
+            f"Closest lines L{lo_n}-L{hi_n}:\n{snippet}",
+            None,
+        )
+
+    s_idx, e_idx = matches[0]
+    first_src = next((ln for ln in src_lines[s_idx:e_idx] if ln.strip()), "")
+    first_old = next((ln for ln in norm_old.splitlines() if ln.strip()), "")
+    src_indent = len(first_src) - len(first_src.lstrip(" "))
+    old_indent = len(first_old) - len(first_old.lstrip(" "))
+    delta_indent = (
+        src_indent - old_indent
+        if ("\t" not in first_src[:src_indent] and "\t" not in first_old[:old_indent])
+        else 0
+    )
+
+    needs_trailing_nl = bool(
+        e_idx > s_idx and src_lines[e_idx - 1].endswith("\n")
+    )
+
+    def _join_replacement(rep_body: str) -> str:
+        piece = (
+            rep_body + "\n"
+            if needs_trailing_nl and not rep_body.endswith("\n")
+            else rep_body
+        )
+        joined = "".join(src_lines[:s_idx]) + piece + "".join(src_lines[e_idx:])
+        predominantly_crlf = current.count("\r\n") > (norm_current.count("\n") / 2)
+        return joined.replace("\n", "\r\n") if predominantly_crlf else joined
+
+    reindented_body = _reindent_replacement_block(norm_new, delta_indent)
+    candidates: list[str] = []
+    if reindented_body is not None and reindented_body != norm_new:
+        candidates.append(_join_replacement(reindented_body))
+    candidates.append(_join_replacement(norm_new))
+
+    last_syn_err: str | None = None
+    for cand in candidates:
+        syn_err = _check_python_syntax_py_candidate(path_label, cand)
+        if syn_err is None:
+            return (
+                True,
+                f"Replaced 1 occurrence(s) in {path_label} (indentation-normalized)",
+                cand,
+            )
+        last_syn_err = syn_err
+
+    return False, last_syn_err or f"error: rejected edit_file on {path_label}", None
+
+
+def _check_python_syntax_py_candidate(
+    path_label: str, updated_text: str
+) -> str | None:
+    return _check_python_syntax_if_py(path_label, updated_text)
+
+
+def safe_edit_file(
+    path: str | os.PathLike[str],
+    old_text: str,
+    new_text: str,
+    *,
+    replace_all: bool = False,
+) -> tuple[bool, str]:
+    """Local Path-based safe edit helper with indent-normalized fallback, `.py` AST guard, and difflib echo."""
+    target = Path(path)
+    if not isinstance(old_text, str) or not old_text:
+        return False, f"error: old_text must be a non-empty string for {target}"
+    current = target.read_text(encoding="utf-8")
+    ok, msg, updated = _apply_safe_edit_text(
+        current,
+        sanitize_utf8(old_text),
+        sanitize_utf8(new_text),
+        path_label=str(target),
+        replace_all=replace_all,
+    )
+    if ok and updated is not None:
+        target.write_bytes(updated.encode("utf-8"))
+    return ok, msg
+
+
 class WorkspaceTools:
     """Safe, multimodal, log-offloading container workspace tools over `Session`."""
 
@@ -781,7 +1069,7 @@ class WorkspaceTools:
         new_text: str,
         replace_all: bool = False,
     ) -> str:
-        """Replaces `old_text` with `new_text` under an async lock with CRLF fallback."""
+        """Replaces `old_text` with `new_text` under an async lock with indent/CRLF fallback, `.py` AST guard, and difflib echo."""
         resolved = self.resolve_path(path)
         if not isinstance(old_text, str) or not old_text:
             return f"error: old_text must be a non-empty string for {resolved}"
@@ -791,66 +1079,19 @@ class WorkspaceTools:
         async with self._edit_lock:
             raw = await self.session.read_file(resolved)
             current = raw.decode("utf-8", "replace")
-
-            exact_count = current.count(safe_old)
-            if exact_count > 1 and not replace_all:
-                return (
-                    f"error: old_text occurs {exact_count} times in {resolved}; "
-                    "add surrounding lines for uniqueness or set replace_all=True"
-                )
-            if exact_count >= 1:
-                updated = (
-                    current.replace(safe_old, safe_new)
-                    if replace_all
-                    else current.replace(safe_old, safe_new, 1)
-                )
-                await self.session.write_file(
-                    resolved, updated.encode("utf-8"), append=False
-                )
-                replaced = exact_count if replace_all else 1
-                return f"Replaced {replaced} occurrence(s) in {resolved}"
-
-            # CRLF-normalized fallback when mismatch is strictly `\r\n` vs `\n`
-            norm_current = current.replace("\r\n", "\n")
-            norm_old = safe_old.replace("\r\n", "\n")
-            norm_count = norm_current.count(norm_old)
-            if norm_count == 0:
-                return f"error: old_text was not found in {resolved}"
-            if norm_count > 1 and not replace_all:
-                return (
-                    f"error: old_text occurs {norm_count} times in {resolved} "
-                    "(after CRLF normalization); add context or set replace_all=True"
-                )
-
-            crlf_old = norm_old.replace("\n", "\r\n")
-            norm_new = safe_new.replace("\r\n", "\n")
-            if current.count(crlf_old) == norm_count:
-                crlf_new = norm_new.replace("\n", "\r\n")
-                updated = (
-                    current.replace(crlf_old, crlf_new)
-                    if replace_all
-                    else current.replace(crlf_old, crlf_new, 1)
-                )
-            else:
-                predominantly_crlf = current.count("\r\n") > (
-                    norm_current.count("\n") / 2
-                )
-                updated_norm = (
-                    norm_current.replace(norm_old, norm_new)
-                    if replace_all
-                    else norm_current.replace(norm_old, norm_new, 1)
-                )
-                updated = (
-                    updated_norm.replace("\n", "\r\n")
-                    if predominantly_crlf
-                    else updated_norm
-                )
-
+            ok, msg, updated = _apply_safe_edit_text(
+                current,
+                safe_old,
+                safe_new,
+                path_label=resolved,
+                replace_all=bool(replace_all),
+            )
+            if not ok or updated is None:
+                return msg
             await self.session.write_file(
                 resolved, updated.encode("utf-8"), append=False
             )
-            replaced = norm_count if replace_all else 1
-            return f"Replaced {replaced} occurrence(s) in {resolved} (CRLF-normalized)"
+            return msg
 
     @staticmethod
     def tool_schemas() -> list[dict[str, Any]]:

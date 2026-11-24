@@ -30,7 +30,7 @@ from typing import Any
 
 import openai
 
-from .model_client import OutOfTimeError
+from .model_client import OutOfTimeError, strip_think_tags
 
 DEFAULT_COMPACT_AT_TOKENS = 95_000
 MIN_LLM_COMPACT_SEC = 8.0
@@ -644,6 +644,12 @@ class ContextCompactor:
             messages[:cut], mcp_mutations=mcp_muts
         )
         ledger_block = format_facts_ledger(facts)
+        if self.mcp_supervisor is not None and hasattr(
+            self.mcp_supervisor, "compact_namespace_summary"
+        ):
+            ns_line = str(self.mcp_supervisor.compact_namespace_summary() or "").strip()
+            if ns_line:
+                ledger_block = f"{ledger_block}\n- {ns_line}"
 
         eff_deadline = self._compute_safe_deadline(
             deadline_sec=deadline_sec, reserve_sec=reserve_sec
@@ -688,7 +694,12 @@ class ContextCompactor:
                 enable_cache=False,
                 deadline_sec=eff_deadline,
             )
-            summary_text = (reply.visible_text or reply.text or "").strip()
+            vis_attr = getattr(reply, "visible_text", None)
+            summary_text = (
+                vis_attr.strip()
+                if isinstance(vis_attr, str)
+                else strip_think_tags(str(getattr(reply, "text", "") or "")).strip()
+            )
             if reply.finish_reason == "length" and summary_text:
                 summary_text += "\n[summary truncated at output token limit]"
         except (OutOfTimeError, asyncio.TimeoutError, openai.OpenAIError) as exc:

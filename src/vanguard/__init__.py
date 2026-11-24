@@ -5,17 +5,24 @@
 
 from __future__ import annotations
 
-from .agent_loop import VanguardAgent, solve
+from .agent_loop import VanguardAgent, safe_edit_file, solve
 from .challenger import ChallengerVerdict, VeriHarnessChallenger
 from .container_audit import AuditReport, audit_directory_local, run_container_audit
 from .context_compactor import ContextCompactor, DoomLoopDetector
-from .mcp_supervisor import MCPClient, MCPSupervisor
+from .mcp_supervisor import (
+    MCPClient,
+    MCPSupervisor,
+    NamespaceState,
+    evaluate_pre_completion_gate,
+)
 from .model_client import (
     ModelClient,
     ModelProfile,
     StreamReply,
+    coerce_tool_args,
     detect_profile,
     estimate_call_cost_usd,
+    normalize_assistant_turn,
 )
 from .protocol_bridge import (
     Session,
@@ -23,7 +30,7 @@ from .protocol_bridge import (
     run_server,
 )
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 __all__ = [
     "AuditReport",
@@ -34,15 +41,20 @@ __all__ = [
     "MCPSupervisor",
     "ModelClient",
     "ModelProfile",
+    "NamespaceState",
     "Session",
     "StreamReply",
     "VanguardAgent",
     "VeriHarnessChallenger",
     "WorkspaceTools",
     "audit_directory_local",
+    "coerce_tool_args",
     "detect_profile",
     "estimate_call_cost_usd",
+    "evaluate_pre_completion_gate",
+    "normalize_assistant_turn",
     "run_container_audit",
     "run_server",
+    "safe_edit_file",
     "solve",
 ]

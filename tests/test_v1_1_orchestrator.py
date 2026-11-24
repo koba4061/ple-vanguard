@@ -281,19 +281,23 @@ def _make_mcp_http_handler(
 
 
 def test_v1_1_version_submission_yaml_and_static_prompt_invariants() -> None:
-    assert vanguard.__version__ == "1.1.0"
+    assert vanguard.__version__ == "1.2.0"
     assert vanguard.estimate_call_cost_usd is estimate_call_cost_usd
 
     sub = yaml.safe_load((REPO_ROOT / "submission.yaml").read_text(encoding="utf-8"))
     assert sub["name"] == "ple-vanguard"
-    assert sub["model_api"] == "google-cloud/gemini-4-argon"
+    assert sub["model_api"] in {
+        "google-cloud/gemini-4-argon",
+        "google-cloud/gemini-4-neon",
+        "google-cloud/gemini-4-carbon",
+    }
     assert sub["env"] == {
         "MAX_OUTPUT_TOKENS": "32768",
         "COMPACT_AT_TOKENS": "68000",
         "VERIFY_MAX_ROUNDS": "2",
-        "MAX_AGENT_TURNS": "64",
-        "WRAP_UP_TOOL_TURNS": "8",
-        "MAX_TASK_COST_USD": "1.35",
+        "MAX_AGENT_TURNS": "80",
+        "WRAP_UP_TOOL_TURNS": "10",
+        "MAX_TASK_COST_USD": "3.50",
         "FINISH_MARGIN_SEC": "240",
         "ADAPTIVE_EFFORT": "1",
     }

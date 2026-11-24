@@ -23,6 +23,7 @@ import time
 from typing import Any, Callable
 
 from .container_audit import AuditReport
+from .model_client import coerce_tool_args
 from .prompts import CHALLENGER_SYSTEM_PROMPT
 
 
@@ -193,6 +194,9 @@ def _sanitize_json_arguments(raw_args: Any) -> tuple[str, dict[str, Any]]:
         stripped = raw_args.strip()
         if not stripped:
             return "{}", {}
+        coerced = coerce_tool_args(stripped)
+        if isinstance(coerced, dict):
+            return json.dumps(coerced, ensure_ascii=False), coerced
         try:
             parsed = json.loads(stripped)
             if isinstance(parsed, dict):
@@ -218,6 +222,7 @@ def _normalize_tool_calls(raw_calls: Any) -> list[dict[str, Any]]:
                 name = str(getattr(fn, "name", "") or tc.get("name") or "")
                 raw_args = getattr(fn, "arguments", tc.get("arguments", "{}"))
             extra_content = tc.get("extra_content")
+            psf = tc.get("provider_specific_fields")
         else:
             call_id = str(getattr(tc, "id", None) or f"challenger_call_{idx + 1}")
             fn = getattr(tc, "function", None)
@@ -228,6 +233,7 @@ def _normalize_tool_calls(raw_calls: Any) -> list[dict[str, Any]]:
                 name = str(getattr(tc, "name", "") or "")
                 raw_args = getattr(tc, "arguments", "{}")
             extra_content = getattr(tc, "extra_content", None)
+            psf = getattr(tc, "provider_specific_fields", None)
 
         args_json, args_dict = _sanitize_json_arguments(raw_args)
         entry: dict[str, Any] = {
@@ -241,6 +247,8 @@ def _normalize_tool_calls(raw_calls: Any) -> list[dict[str, Any]]:
         }
         if extra_content is not None:
             entry["extra_content"] = extra_content
+        if psf is not None:
+            entry["provider_specific_fields"] = psf
         normalized.append(entry)
     return normalized
 
@@ -274,6 +282,7 @@ def _normalize_completion_response(raw: Any) -> tuple[dict[str, Any], str, list[
         thinking_blocks = target.get("thinking_blocks")
         reasoning_content = target.get("reasoning_content")
         extra_content = target.get("extra_content")
+        psf = target.get("provider_specific_fields")
     else:
         raw_content = getattr(target, "content", None)
         if raw_content is None:
@@ -282,6 +291,7 @@ def _normalize_completion_response(raw: Any) -> tuple[dict[str, Any], str, list[
         thinking_blocks = getattr(target, "thinking_blocks", None)
         reasoning_content = getattr(target, "reasoning_content", None)
         extra_content = getattr(target, "extra_content", None)
+        psf = getattr(target, "provider_specific_fields", None)
 
     visible_text = _extract_visible_text(raw_content)
     norm_calls = _normalize_tool_calls(raw_calls)
@@ -303,6 +313,8 @@ def _normalize_completion_response(raw: Any) -> tuple[dict[str, Any], str, list[
         assistant_msg["reasoning_content"] = reasoning_content
     if extra_content is not None:
         assistant_msg["extra_content"] = extra_content
+    if psf is not None:
+        assistant_msg["provider_specific_fields"] = psf
 
     return assistant_msg, visible_text, norm_calls
 

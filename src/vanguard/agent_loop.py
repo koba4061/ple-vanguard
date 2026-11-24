@@ -37,8 +37,14 @@ from .context_compactor import (
 )
 from .eng_toolkit import ENG_TOOLKIT_SOURCE
 from .mcp_supervisor import MCPSupervisor
-from .model_client import ContextOverflowError, ModelClient, OutOfTimeError
+from .model_client import (
+    ContextOverflowError,
+    ModelClient,
+    OutOfTimeError,
+    strip_think_tags,
+)
 from .prompts import (
+    COMMIT_FINAL_SUMMARY_DESCRIPTION,
     DELIVERABLE_CHECKPOINT_NUDGE,
     EMERGENCY_PACKAGE_PROMPT,
     STATIC_SYSTEM_PROMPT,
@@ -55,6 +61,7 @@ from .protocol_bridge import (
     TaskError,
     WorkspaceTools,
     positive_int,
+    safe_edit_file,
     time_share,
 )
 
@@ -136,22 +143,37 @@ def _is_mutating_mcp_tool_name(unprefixed_tool_name: str) -> bool:
         return True
     return False
 
+def _extract_reply_visible_text(reply: Any) -> str:
+    """Returns `reply.visible_text` without ever falling back to `<thought>`-bearing `reply.text`."""
+    vis = getattr(reply, "visible_text", None)
+    if isinstance(vis, str):
+        return vis.strip()
+    return strip_think_tags(str(getattr(reply, "text", "") or "")).strip()
+
+
 VANGUARD_CONTROL_TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
             "name": "commit_final_summary",
-            "description": (
-                "Record a complete, citation-backed candidate final engineering summary "
-                "covering governing documents, verified engineering quantities/clauses, "
-                "created deliverable file paths, and completed World MCP actions."
-            ),
+            "description": COMMIT_FINAL_SUMMARY_DESCRIPTION,
             "parameters": {
                 "type": "object",
                 "properties": {
                     "summary": {
                         "type": "string",
-                        "description": "Complete, self-contained authoritative engineering summary.",
+                        "description": (
+                            "Complete, self-contained authoritative PE engineering summary "
+                            "(single committed disposition, US Customary + SI dual units, "
+                            "`[SUPERSEDED - EXCLUDED]` citations, deliverable paths, and MCP mutation receipts)."
+                        ),
+                    },
+                    "readonly_namespaces": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Optional list of inspected MCP namespaces confirmed to require zero state mutations."
+                        ),
                     },
                 },
                 "required": ["summary"],
@@ -236,6 +258,7 @@ class VanguardAgent:
         enable_baseline_snapshot: bool | None = None,
         enable_auto_audit: bool | None = None,
         adaptive_effort: bool | None = None,
+        max_mcp_gate_blocks: int | None = None,
         scratch_root: str | None = None,
     ) -> None:
         self.session = session
@@ -362,6 +385,14 @@ class VanguardAgent:
         self._mcp_breadth_nudged: bool = False
         self._mutating_mcp_calls: int = 0
         self._mcp_action_gate_checked: bool = False
+        if max_mcp_gate_blocks is not None:
+            self.max_mcp_gate_blocks: int = max(0, int(max_mcp_gate_blocks))
+        elif os.environ.get("MAX_MCP_GATE_BLOCKS") is not None:
+            self.max_mcp_gate_blocks = max(0, int(os.environ["MAX_MCP_GATE_BLOCKS"]))
+        else:
+            self.max_mcp_gate_blocks = 2 if self.verify_max_rounds >= 2 else 0
+        self._mcp_pre_done_blocks: int = 0
+        self._last_fs_sync_mcp_seq: int = 0
         self.adaptive_effort: bool = (
             bool(adaptive_effort)
             if adaptive_effort is not None
@@ -383,7 +414,7 @@ class VanguardAgent:
         *,
         is_wrap_up: bool = False,
     ) -> str | None:
-        """Selects phase-adaptive `reasoning_effort` for Gemini reasoning models."""
+        """Selects phase-adaptive `reasoning_effort` (`xhigh` on Neon, `high` on Argon/Carbon/Flash)."""
         if not self.adaptive_effort or self.model_client.profile.family != "gemini":
             return None
         t = self._current_turn if turn is None else int(turn)
@@ -394,7 +425,7 @@ class VanguardAgent:
             or self._needs_high_effort_next
             or bool(self._pending_committed_summary)
         ):
-            return "high"
+            return self.model_client.profile.default_effort or "high"
         return "medium"
 
     def _is_scratch_render_image(self, raw_path: str) -> bool:
@@ -476,6 +507,59 @@ class VanguardAgent:
             if ln.strip() and "|" in ln
         ]
         return entries
+
+    async def _read_register_mcp_items(self) -> list[dict[str, Any]]:
+        """Reads optional `category == 'mcp_action'` items from `requirements_register.json`."""
+        reg_path = f"{self.scratch_root}/requirements_register.json"
+        try:
+            raw = await self.session.read_file(reg_path)
+            data = json.loads(raw.decode("utf-8", "replace"))
+        except Exception:  # noqa: BLE001
+            return []
+        reqs = data.get("requirements") if isinstance(data, dict) else None
+        if not isinstance(reqs, list):
+            return []
+        return [
+            r
+            for r in reqs
+            if isinstance(r, dict)
+            and str(r.get("category") or "").strip().lower() == "mcp_action"
+        ]
+
+    async def _sync_dual_filesystem_after_mcp(self) -> None:
+        """Re-synchronizes `/filesystem/` <-> `/filesystem/filesystem/` if an MCP write occurred since last sync."""
+        latest_w = self.mcp_supervisor.last_write_seq
+        if latest_w <= self._last_fs_sync_mcp_seq:
+            return
+        sync_code = (
+            "import os, shutil\n"
+            "p1, p2 = '/filesystem', '/filesystem/filesystem'\n"
+            "if os.path.isdir(p1) and os.path.isdir(p2) and os.path.realpath(p1) != os.path.realpath(p2):\n"
+            "  try:\n"
+            "    import sys; sys.path.insert(0, " + repr(self.scratch_root) + ")\n"
+            "    import eng_toolkit; eng_toolkit.sync_dual_filesystem_paths(p1, p2)\n"
+            "  except Exception:\n"
+            "    for root, dirs, files in os.walk(p1, followlinks=False):\n"
+            "      rel = os.path.relpath(root, p1)\n"
+            "      if rel == 'filesystem' or rel.startswith('filesystem' + os.sep):\n"
+            "        dirs[:] = []; continue\n"
+            "      dst_dir = os.path.join(p2, rel) if rel != '.' else p2\n"
+            "      if not os.path.isdir(dst_dir): continue\n"
+            "      for fn in files:\n"
+            "        sp = os.path.join(root, fn); dp = os.path.join(dst_dir, fn)\n"
+            "        if os.path.islink(sp): continue\n"
+            "        if not os.path.exists(dp) or os.stat(sp).st_mtime_ns > os.stat(dp).st_mtime_ns:\n"
+            "          shutil.copy2(sp, dp)\n"
+        )
+        try:
+            await self.session.exec(
+                f"python3 -c {shlex.quote(sync_code)}", timeout_sec=15
+            )
+            self._last_fs_sync_mcp_seq = latest_w
+        except Cancelled:
+            raise
+        except Exception:  # noqa: BLE001
+            self._last_fs_sync_mcp_seq = latest_w
 
     async def _run_audit_gate(
         self, *, render_visuals: bool = True
@@ -732,6 +816,8 @@ class VanguardAgent:
             output = await self.workspace_tools.execute(
                 name, args, finish_margin=self.finish_margin_sec
             )
+            if isinstance(output, str) and output.lstrip().lower().startswith("error:"):
+                self._needs_high_effort_next = True
             target_p = str(args.get("path") or "")
             is_scratch_write = target_p.startswith(self.scratch_root) or target_p.startswith("/tmp/")
             if gate_Locked and isinstance(output, str) and not is_scratch_write:
@@ -806,6 +892,10 @@ class VanguardAgent:
             output = report.format_for_prompt()
         elif name == "commit_final_summary":
             summary = str(args.get("summary") or "").strip()
+            if args.get("readonly_namespaces") is not None:
+                self.mcp_supervisor.acknowledge_readonly(
+                    args.get("readonly_namespaces")
+                )
             if not summary:
                 output = "error: commit_final_summary requires a non-empty 'summary' string"
             else:
@@ -1318,12 +1408,13 @@ class VanguardAgent:
                         )
                         continue
 
-                    em_text = (em_reply.visible_text or em_reply.text or "").strip()
+                    em_text = _extract_reply_visible_text(em_reply)
                     if self._pending_committed_summary and (
                         not em_text or len(em_text) < len(self._pending_committed_summary)
                     ):
                         em_text = self._pending_committed_summary
                     if em_text:
+                        await self._sync_dual_filesystem_after_mcp()
                         self.session.draft_final_message = em_text
                         return em_text
                     break
@@ -1331,6 +1422,7 @@ class VanguardAgent:
                 self._in_emergency_packaging = False
                 self._stale_deliverable_lock_active = False
 
+        await self._sync_dual_filesystem_after_mcp()
         wrap_msgs = merge_adjacent_users(
             [*work_msgs, {"role": "user", "content": WRAP_UP_PROMPT}]
         )
@@ -1354,7 +1446,7 @@ class VanguardAgent:
                 deadline_sec=wrap_deadline,
                 reasoning_effort=self._select_turn_effort(is_wrap_up=True),
             )
-            text = (reply.visible_text or reply.text or "").strip()
+            text = _extract_reply_visible_text(reply)
             if self._pending_committed_summary and (
                 not text or len(text) < len(self._pending_committed_summary)
             ):
@@ -1524,7 +1616,7 @@ class VanguardAgent:
                     continue
                 candidate_summary = self._pending_committed_summary
             else:
-                vis_clean = (reply.visible_text or reply.text or "").strip()
+                vis_clean = _extract_reply_visible_text(reply)
                 if self._pending_committed_summary and (
                     not vis_clean
                     or len(vis_clean) < len(self._pending_committed_summary)
@@ -1608,6 +1700,40 @@ class VanguardAgent:
             else:
                 audit_report = self.last_audit_report
 
+            if (
+                self.mcp_supervisor.has_tools
+                and self.enable_auto_audit
+                and self._mcp_pre_done_blocks < self.max_mcp_gate_blocks
+                and (_turn + 1) < self.max_turns
+                and time_ok_for_verify
+                and (
+                    self.max_task_cost_usd <= 0.0
+                    or self.session.estimated_cost_usd
+                    < self.max_task_cost_usd * 0.92
+                )
+            ):
+                reg_mcp_items = await self._read_register_mcp_items()
+                mcp_ok, mcp_checklist = (
+                    self.mcp_supervisor.evaluate_pre_completion_gate(
+                        register_mcp_items=reg_mcp_items
+                    )
+                )
+                if not mcp_ok:
+                    self._mcp_pre_done_blocks += 1
+                    self._needs_high_effort_next = True
+                    self._pending_committed_summary = ""
+                    await self.session.log(
+                        f"agent_loop: World-MCP Pre-Completion Gate blocked premature done "
+                        f"({self._mcp_pre_done_blocks}/{self.max_mcp_gate_blocks})"
+                    )
+                    messages = merge_adjacent_users(
+                        [*messages, {"role": "user", "content": mcp_checklist}]
+                    )
+                    continue
+
+            if self.mcp_supervisor.last_write_seq > self._last_fs_sync_mcp_seq:
+                await self._sync_dual_filesystem_after_mcp()
+
             if can_run_challenger and (
                 self.max_task_cost_usd <= 0.0
                 or self.session.estimated_cost_usd < self.max_task_cost_usd * 0.80
@@ -1618,7 +1744,7 @@ class VanguardAgent:
                     audit_report=audit_report,
                     workdir=self.session.workdir,
                     time_left_sec=self.session.time_left(),
-                    mcp_directory_summary=mcp_summary,
+                    mcp_directory_summary=self.mcp_supervisor.challenger_telemetry_summary(),
                     has_mcp=self.mcp_supervisor.has_tools,
                 )
                 if not verdict.passed and not verdict.skipped:

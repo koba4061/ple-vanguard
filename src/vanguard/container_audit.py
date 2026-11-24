@@ -538,12 +538,13 @@ def _scan_xlsx_openpyxl_or_fallback(path: str, display_name: str) -> tuple[list[
     return errors, uncached
 
 
-def _audit_single_xlsx(path: str, recalc_dir: str, display_name: str | None = None) -> tuple[list[str], list[str]]:
-    """Return (critical_errors, xlsx_issues) for an .xlsx workbook without touching deliverables."""
+def _audit_single_xlsx(path: str, recalc_dir: str, display_name: str | None = None) -> tuple[list[str], list[str], list[str]]:
+    """Return (critical_errors, warnings, xlsx_issues) for an .xlsx workbook without touching deliverables."""
     label = display_name or path
     errors, uncached = _scan_xlsx_openpyxl_or_fallback(path, label)
     xlsx_issues: list[str] = []
     critical_errors: list[str] = []
+    warnings: list[str] = []
 
     for err in errors:
         xlsx_issues.append(err)
@@ -552,15 +553,16 @@ def _audit_single_xlsx(path: str, recalc_dir: str, display_name: str | None = No
     if uncached:
         preview = "; ".join(uncached[:5])
         suffix = f" (+{len(uncached) - 5} more)" if len(uncached) > 5 else ""
-        uncached_msg = (
-            f"XLSX uncached formulas ({len(uncached)}) in {label}: {preview}{suffix}. "
-            "Graders reading data_only=True see None unless recalculated via LibreOffice or written with cached values."
-        )
         xlsx_issues.extend(uncached[:20])
-        critical_errors.append(uncached_msg)
 
-        soffice_bin = _shutil.which("soffice")
+        soffice_bin = _shutil.which("soffice") or _shutil.which("libreoffice")
         if soffice_bin:
+            uncached_msg = (
+                f"XLSX uncached formulas ({len(uncached)}) in {label}: {preview}{suffix}. "
+                "LibreOffice (soffice) is installed in this container: run soffice --headless "
+                "--convert-to xlsx so both live formulas and cached values are populated."
+            )
+            critical_errors.append(uncached_msg)
             try:
                 _os.makedirs(recalc_dir, exist_ok=True)
                 stem_hash = _hashlib.md5(path.encode("utf-8", errors="replace")).hexdigest()[:8]
@@ -598,8 +600,15 @@ def _audit_single_xlsx(path: str, recalc_dir: str, display_name: str | None = No
                         critical_errors.append(f"XLSX error after soffice recalculation: {r_err}")
             except Exception as exc:
                 xlsx_issues.append(f"{label}: soffice headless recalculation check failed ({exc})")
+        else:
+            warnings.append(
+                f"XLSX uncached formulas ({len(uncached)}) in {label}: {preview}{suffix}. "
+                "LibreOffice (soffice) is not installed in this container; preserve required live "
+                "Excel formulas intact (do NOT overwrite required formulas with static numbers "
+                "unless requested) and verify numeric outputs in Python."
+            )
 
-    return critical_errors, xlsx_issues
+    return critical_errors, warnings, xlsx_issues
 
 
 def _audit_dxf_file(path: str, renders_dir: str, render_visuals: bool) -> tuple[list[str], list[str], list[str], list[str]]:
@@ -961,16 +970,17 @@ def _audit_zip_archive(path: str, recalc_dir: str) -> tuple[list[str], list[str]
                     info = zf.getinfo(m)
                     if info.file_size <= 25 * 1024 * 1024:
                         data = zf.read(m)
-                        if _shutil.which("soffice") or "openpyxl" in _os.sys.modules:
+                        if _shutil.which("soffice") or _shutil.which("libreoffice") or "openpyxl" in _os.sys.modules:
                             _os.makedirs(recalc_dir, exist_ok=True)
                             m_hash = _hashlib.md5(f"{path}:{m}".encode("utf-8")).hexdigest()[:8]
                             tmp_xlsx = _os.path.join(recalc_dir, f"zip_{m_hash}_{_posixpath.basename(m)}")
                             with open(tmp_xlsx, "wb") as out_f:
                                 out_f.write(data)
-                            z_crit, z_xlsx = _audit_single_xlsx(
+                            z_crit, z_warn_x, z_xlsx = _audit_single_xlsx(
                                 tmp_xlsx, recalc_dir, display_name=f"{path}::{m}"
                             )
                             crit.extend(z_crit)
+                            warns.extend(z_warn_x)
                             xlsx_issues.extend(z_xlsx)
                         else:
                             z_errs, z_unc = _scan_xlsx_ooxml_stdlib(data, f"{path}::{m}")
@@ -979,8 +989,9 @@ def _audit_zip_archive(path: str, recalc_dir: str) -> tuple[list[str], list[str]
                                 crit.append(f"XLSX formula/cell error: {e}")
                             if z_unc:
                                 xlsx_issues.extend(z_unc[:10])
-                                crit.append(
-                                    f"XLSX uncached formulas ({len(z_unc)}) inside {path}::{m}"
+                                warns.append(
+                                    f"XLSX uncached formulas ({len(z_unc)}) inside {path}::{m}: "
+                                    "LibreOffice (soffice) is not installed in this container; preserve required live Excel formulas."
                                 )
     except (_zipfile.BadZipFile, _zipfile.LargeZipFile, OSError, EOFError) as exc:
         crit.append(f"Corrupt or invalid .zip file {path}: {exc}")
@@ -1441,8 +1452,9 @@ def _run_audit_engine(
                         warnings.extend(z_warn)
                         xlsx_issues.extend(z_xlsx)
                     elif ext == ".xlsx":
-                        x_crit, x_issues = _audit_single_xlsx(full_f, recalc_dir)
+                        x_crit, x_warn, x_issues = _audit_single_xlsx(full_f, recalc_dir)
                         critical_errors.extend(x_crit)
+                        warnings.extend(x_warn)
                         xlsx_issues.extend(x_issues)
                     elif ext == ".dxf":
                         d_crit, d_warn, d_cad, d_pngs = _audit_dxf_file(
