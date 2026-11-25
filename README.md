@@ -1,27 +1,37 @@
-# PLE-Vanguard: Verification-Gated Two-Stage Engineering Harness
+# PLE-Vanguard: Verification-First Agentic Control & Empirical Cross-Family Harness
 
-**PLE-Vanguard** is an open-source, container-isolated WebSocket v1 agent harness designed for **Physical-Engineering's Last Exam (PLE)**.
+**PLE-Vanguard (`v1.3.0`)** is a clean-room, zero-task-ID-branching WebSocket v1 agent harness for **Google — Physical-Engineering's Last Exam (PLE)**.
 
-## Architecture Overview
+## Stage 2 Configuration & Official Ruling Disclosures (`#761330` & `#761530`)
 
-1. **Layer 0 — Resilient WebSocket v1 Protocol Bridge (`src/vanguard/protocol_bridge.py`)**
-   - Concurrency-bounded container I/O (`MAX_IN_FLIGHT = 6`, safely inside the 8-request evaluator limit).
-   - Non-ASCII UTF-8 JSON framing (`ensure_ascii=False`) with strict 16 MiB frame checks and 4 MiB chunked writes.
-   - Protected final-message slots (`verified_final_message` vs `draft_final_message`) and `< 7.5s` `cancel` grace unwinding.
-   - Multimodal `WorkspaceTools` (`bash` with `>35k` char log offloading to `/tmp/_vanguard/logs/`, paged `read_file` with PNG/JPEG/WEBP vision, `write_file`, and CRLF-tolerant `edit_file`).
+- **Primary Stage 2 Model (`submission.yaml`)**: `google-cloud/gemini-4-carbon` (`MAX_OUTPUT_TOKENS: "65536"`, `COMPACT_AT_TOKENS: "68000"`, `VERIFY_MAX_ROUNDS: "2"`, `MAX_AGENT_TURNS: "80"`, `WRAP_UP_TOOL_TURNS: "10"`, `MAX_TASK_COST_USD: "10.00"`, `ADAPTIVE_EFFORT: "1"`).
+- **Uniform Single-Model Dev `artifacts/` (`Ruling #761330`)**: Committed `artifacts/` are exported strictly from single-model `google-cloud/gemini-3.8-flash` Harbor runs via `eval/run.py` / `kit artifacts --from` without manual edits to `artifacts/manifest.json`. Switching `submission.yaml` `model_api` to `google-cloud/gemini-4-carbon` prior to final commit accounts for the expected `submission.yaml` entry delta in `artifacts/manifest.json`.
+- **Stage 2 Pareto Token Economics (`Ruling #761530`)**: Built-in telemetry and cost governors use the official fixed Stage-2 Pareto unit rates across all 11 `kit/models.py` (`5cf736f`) models.
 
-2. **Layer 1 — Strict Multi-Provider Streaming Client & Prefix Caching (`src/vanguard/model_client.py`, `src/vanguard/prompts.py`)**
-   - Byte-identical token-0 `STATIC_SYSTEM_PROMPT` + pure 3-breakpoint ephemeral `apply_cache_control` for 90–95% Vertex AI prefix cache savings.
-   - Provider-aware `ModelProfile` parameter hygiene across `claude-opus-5-5` (`drop_params: false` strict parameter stripping, orphan-proof `thinking_blocks` signature merging), `gemini-4-argon` (`HIGH` effort cap, `thought_signature` deep merge), `gpt-6` (Responses API), `glm-5.2`, `gpt-oss-120b`, `gemma-4-26b`, and `llama-4-maverick`.
+## 4-Layer Architecture (`src/vanguard/`)
 
-3. **Layer 2 — Archipelago MCP Catalog & Non-Destructive APEC Compaction (`src/vanguard/mcp_supervisor.py`, `src/vanguard/context_compactor.py`)**
-   - Streamable-HTTP `MCPClient` with automatic `Mcp-Session-Id` stale-session recovery, exact URL preservation, and 264-tool Archipelago Catalog compression (`mcp_search` + `mcp_call` preserving `structuredContent` and images).
-   - Atomic `[assistant(tool_calls), tool_1..tool_k]` turn-group `ContextCompactor` with deterministic engineering state ledgers and `DoomLoopDetector`.
+| Layer | Module(s) | Core Responsibility & Engineering Failure Modes Prevented |
+|---|---|---|
+| **Layer 0** | `protocol_bridge.py` | Concurrency-bounded WebSocket v1 `Session` (`MAX_IN_FLIGHT = 6`), `<= 16 MiB` UTF-8 framing (`ensure_ascii=False`), `>35k` log offloading to `/tmp/_vanguard/logs/`, `< 7.5s` `cancel` grace unwinding (`< 10s` `CANCEL_GRACE_SEC`) preserving `verified_final_message`, and `ast.parse`-guarded `safe_edit_file`. |
+| **Layer 1** | `model_client.py`, `prompts.py` | Zero-400 streaming adapter (`stream=True` everywhere) across all **11 official `google-cloud/*` models** (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-argon`, `gemini-4-hydrogen`, `gemini-3.8-flash`, `gemini-3.1-pro-preview`, `claude-opus-5-5`, `gpt-oss-120b`, `glm-5.2`, `gemma-4-26b`, `llama-4-maverick`), ID-keyed `extra_content.google.thought_signature` deep-merge, `Gemma` `<channel\|>call:` rescue + `8,192` output / `56,320` proactive compaction caps, and static token-0 prefix caching. |
+| **Layer 2** | `mcp_supervisor.py`, `context_compactor.py`, `eng_toolkit.py` | Streamable-HTTP `MCPClient` (exact URL preservation, `Mcp-Session-Id` recovery, `inputSchema` scalar coercion, `evaluate_pre_completion_gate` readback audit), atomic `[assistant(tool_calls), tool_1..tool_k]` `68k` APEC compaction, and `/tmp/_vanguard/eng_toolkit.py` (corner-anchored IFC4 `IfcRelAggregates`, 3D A* MEP routing, NIST 135 `UPV*`, FDS `D*/dx`, cumulative AC `V_drop` + Neher-McGrath + NEC 310.10(G) MILP, Terzaghi settlement, ASCE 7 LRFD shear, sparse CSC solver, and bidirectional `/filesystem/` + `/app/files/filesystem/` mirroring). |
+| **Layer 3** | `container_audit.py`, `challenger.py`, `agent_loop.py` | **Gate 1** (`$0` deterministic audit): container `.venv` site-packages discovery, pure-stdlib STEP `ISO-10303-21` entity check, `.zip` inspection (`0`-byte, `<300 B` `'Initial Draft'` stubs, `<120 B` empty `.dxf`, nested wrappers, Pandas `Unnamed: 0` CSV shifts), and workspace `templates/` JSON/CSV/XLSX schema parity. **Gate 2** (`VeriHarnessChallenger`): fresh-context (`enable_cache=False`) `bash_readonly_check` recomputation (`VERIFY_MAX_ROUNDS = 2`), Turn-18/24 Hard `v1` Gate, and 18-Turn SHA-256 Sync Gate. |
 
-4. **Layer 3 — Two-Gate Pre-Completion Verification (`src/vanguard/container_audit.py`, `src/vanguard/challenger.py`, `src/vanguard/agent_loop.py`)**
-   - **4-Stage PE Solver Workflow**: Revision/distractor triage (`corpus_triage.json`) -> `Default-FAIL` requirements register (`requirements_register.json`) -> Phase 3A strict physical feasibility ($G = 1$) -> Phase 3B programmatic optimization ($O' \to 1$).
-   - **Gate 1 (`run_container_audit`)**: Zero-LLM-cost container audit checking size/count caps, symlinks, case collisions, dual-path `/filesystem/` sync, `.xlsx` formula errors & uncached formulas (with `soffice --headless` recalc), `.dxf` `ezdxf` audit, `.ifc` `ifcopenshell` hierarchy & 3D clash detection, and rendering `.pdf`/`.docx`/`.dxf` previews to `/tmp/_vanguard/renders/*.png`.
-   - **Gate 2 (`VeriHarnessChallenger`)**: Fresh-context, ephemeral (`enable_cache=False`) independent verification & Python recomputation loop that strictly rejects empty/ambiguous verdicts and blocks mutating MCP calls during audit.
+## Reproducible Verification & Evaluation Commands
+
+```bash
+# 1. Unit, E2E WebSocket & Protocol Tests + Static Preflight
+uv run --with pytest --with pytest-asyncio --with websockets --with openai --with pyyaml pytest tests -q
+uv run --with pyyaml python scripts/preflight_local.py
+
+# 2. Official Artifact Validation & Live 8-Stage Docker Kit Check (run from google-research/ple checkout)
+uv run python -m kit artifacts ../ple-vanguard
+uv run python -m kit check --rebuild --cancel-test ../ple-vanguard
+
+# 3. Dev Evaluation (Exported Uniform Artifacts vs. Cross-Family --no-export)
+uv run python eval/run.py ../ple-vanguard --tasks landscape-sheet-revision,seismic-diaphragm-shear --trials 1
+uv run python eval/run.py ../ple-vanguard --no-export --tasks data-center-site-model,lv-cable-sizing --trials 1
+```
 
 ## License
 

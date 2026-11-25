@@ -356,6 +356,73 @@ def test_audit_detects_dual_path_filesystem_desync(tmp_path: Path) -> None:
     assert synced_report.dual_path_alerts == []
     assert synced_report.ok is True
 
+    # Also detect (<workdir>, <workdir>/filesystem) layout (e.g., /app/files/output vs /app/files/filesystem/output)
+    w_root = tmp_path / "app" / "files"
+    w_out = w_root / "output"
+    w_fs_out = w_root / "filesystem" / "output"
+    w_out.mkdir(parents=True)
+    w_fs_out.mkdir(parents=True)
+    (w_fs_out / ".keep").write_bytes(b"")
+    with zipfile.ZipFile(w_out / "submission.zip", "w") as zf:
+        zf.writestr("calc_summary.json", '{"ok": true}')
+    w_report = audit_directory_local([str(w_out)], render_visuals=False)
+    assert w_report.ok is False
+    assert len(w_report.dual_path_alerts) == 1
+    assert "/app/files/filesystem/output/submission.zip" in w_report.dual_path_alerts[0]
+    (w_fs_out / "submission.zip").write_bytes((w_out / "submission.zip").read_bytes())
+    w_synced = audit_directory_local([str(w_out), str(w_fs_out)], render_visuals=False)
+    assert w_synced.dual_path_alerts == []
+    assert w_synced.ok is True
+
+
+def test_audit_detects_template_json_xlsx_csv_schema_drift_and_nested_zip_wrapper(
+    tmp_path: Path,
+) -> None:
+    proj = tmp_path / "proj_seismic"
+    tpl_dir = proj / "templates"
+    out_dir = proj / "output"
+    tpl_dir.mkdir(parents=True)
+    out_dir.mkdir(parents=True)
+
+    (tpl_dir / "design_record.json").write_text(
+        '{"system_id": "", "base_shear_x_kips": 0.0, "base_shear_y_kips": 0.0}',
+        encoding="utf-8",
+    )
+    (tpl_dir / "disposition_register.schema.json").write_text(
+        '{"type": "array", "items": {"type": "object", "required": ["comment_id", "package", "resolution"]}}',
+        encoding="utf-8",
+    )
+
+    # 1. Nested 'submission/' wrapper + missing JSON keys + Pandas 'Unnamed: 0' + missing CSV schema column
+    bad_zip = out_dir / "submission.zip"
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr("submission/design_record.json", '{"project": "custom_only"}')
+        zf.writestr("submission/disposition_register.csv", "Unnamed: 0,comment_id,package\n0,C1,BP-2\n")
+
+    bad_rep = audit_directory_local([str(out_dir)], render_visuals=False)
+    assert bad_rep.ok is False
+    joined_errs = "\n".join(bad_rep.critical_errors)
+    assert "Nested wrapper folder 'submission/'" in joined_errs
+    assert "Template JSON key mismatch" in joined_errs
+    assert "base_shear_x_kips" in joined_errs
+    assert "Unnamed: 0" in joined_errs
+    assert "CSV header mismatch" in joined_errs
+    assert "resolution" in joined_errs
+
+    # 2. Clean root-level archive matching template keys & CSV schema passes cleanly
+    with zipfile.ZipFile(bad_zip, "w") as zf:
+        zf.writestr(
+            "design_record.json",
+            '{"system_id": "SW-1", "base_shear_x_kips": 1111.8, "base_shear_y_kips": 1313.4}',
+        )
+        zf.writestr(
+            "disposition_register.csv",
+            "comment_id,package,resolution\nC1,BP-2,Concur and revised\n",
+        )
+    good_rep = audit_directory_local([str(out_dir)], render_visuals=False)
+    assert good_rep.ok is True
+    assert good_rep.critical_errors == []
+
 
 def test_audit_detects_xlsx_ref_errors_and_uncached_formulas_stdlib_and_openpyxl(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

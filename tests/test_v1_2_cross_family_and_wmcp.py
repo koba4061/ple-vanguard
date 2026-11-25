@@ -216,7 +216,7 @@ def _stream_from_turn(
 def test_neon_xhigh_profile_vs_carbon_argon_high_clamping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert vanguard.__version__ == "1.2.0"
+    assert vanguard.__version__ == "1.3.0"
 
     neon = detect_profile("gemini-4-neon", "google-cloud/gemini-4-neon")
     assert neon.family == "gemini"
@@ -287,7 +287,7 @@ def test_11_model_cost_estimation_including_neon_hydrogen_and_carbon(
     ) == pytest.approx(
         (40_000 * 1.50 + 60_000 * 0.075 + 10_000 * 7.50) / 1_000_000.0, abs=1e-9
     )
-    # 3. Carbon Intro (<=200k & >200k 2x cliff) and Standard tier
+    # 3. Carbon Intro (unset) vs Standard (#761530 fixed Pareto in submission.yaml)
     assert estimate_call_cost_usd("gemini-4-carbon", 100_000, 10_000, 60_000) == pytest.approx(
         0.186, abs=1e-9
     )
@@ -298,14 +298,13 @@ def test_11_model_cost_estimation_including_neon_hydrogen_and_carbon(
     assert estimate_call_cost_usd(
         "google-cloud/gemini-4-carbon", 100_000, 10_000, 60_000
     ) == pytest.approx(0.372, abs=1e-9)
-    monkeypatch.delenv("ARGON_PRICING_TIER", raising=False)
 
-    # 4-12: Remaining 9 competition models
+    # 4-12: Remaining 9 competition models (#761530 official fixed Pareto rates with ARGON_PRICING_TIER=standard)
     expected_single_1m = {
-        "google-cloud/gemini-4-argon": (2.00 + 10.00),
-        "google-cloud/gemini-3.8-flash": (0.50 + 3.00),
+        "google-cloud/gemini-4-argon": (4.00 + 20.00),
+        "google-cloud/gemini-3.8-flash": (1.50 + 7.50),
         "gemini/gemini-3.5-flash-lite": (0.10 + 0.40),
-        "google-cloud/gemini-3.1-pro-preview": 2.0 * (1.25 + 10.00),  # 1M > 200k -> 2x
+        "google-cloud/gemini-3.1-pro-preview": (4.00 + 18.00),  # 1M > 200k -> $4 / $18
         "google-cloud/claude-opus-5-5": (4.00 + 20.00),
         "google-cloud/glm-5.2": (1.40 + 4.40),
         "google-cloud/gemma-4-26b": (0.15 + 0.60),
@@ -359,7 +358,7 @@ async def test_gemma_leaked_tool_call_extraction_and_argument_coercion() -> None
     # Truncated JSON must still return None (never silently swallowed)
     assert coerce_tool_args('{"command": "unclosed') is None
 
-    # 2. Leaked native `<|tool_call|>` and `<tool_call>` extraction while ignoring `<thought>`
+    # 2. Leaked native `<|tool_call|>`, `<|tool_call>...<tool_call|>`, and `<|channel>thought...<channel|>` extraction
     valid = {"bash", "mcp_call", "read_file"}
     raw_gemma_content = (
         "<thought>Wait, do NOT run <|tool_call|>call:bash{command:'rm -rf /'}<|/tool_call|>.\n"
@@ -376,6 +375,20 @@ async def test_gemma_leaked_tool_call_extraction_and_argument_coercion() -> None
     assert json.loads(msg["tool_calls"][0]["function"]["arguments"]) == {
         "command": "python3 /tmp/_vanguard/check.py",
         "timeout_sec": 30,
+    }
+
+    raw_gemma4_wire = (
+        "<|channel>thought\nCheck workspace first, never <|tool_call>call:bash{command:'false'}<tool_call|>.<channel|>"
+        "<|tool_call>call:bash{command:<|\"|>ls -la /filesystem<|\"|>}<tool_call|>"
+    )
+    msg_wire = normalize_assistant_turn(
+        {"role": "assistant", "content": raw_gemma4_wire}, valid_tools=valid
+    )
+    assert msg_wire["content"] is None
+    assert len(msg_wire["tool_calls"]) == 1
+    assert msg_wire["tool_calls"][0]["function"]["name"] == "bash"
+    assert json.loads(msg_wire["tool_calls"][0]["function"]["arguments"]) == {
+        "command": "ls -la /filesystem"
     }
 
     # XML `<tool_call>` with nested `mcp_call` arguments
@@ -1203,8 +1216,58 @@ def test_audit_xlsx_uncached_formulas_nonblocking_without_soffice_blocking_with_
     # Case 2: container WITH soffice -> ok=False, critical error prompts soffice recalculation
     import subprocess as _sp
 
+    monkeypatch.setenv("shutil_which_dummy", "1")
     monkeypatch.setattr(shutil, "which", lambda cmd: "/usr/bin/soffice" if cmd in ("soffice", "libreoffice") else None)
     monkeypatch.setattr(_sp, "run", lambda *a, **kw: None)
     rep_with_soffice = audit_directory_local([str(out_dir)], render_visuals=False)
     assert rep_with_soffice.ok is False
     assert any("XLSX uncached formulas" in e for e in rep_with_soffice.critical_errors)
+
+
+def test_v1_3_zip_stub_dxf_md_and_stdlib_ifc_hallucination_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies empirical Wave-G1 guards: hallucinated STEP IFC, 35-byte .dxf stub, and 58-byte v1 draft .md inside .zip."""
+    import zipfile
+    from vanguard.container_audit import audit_directory_local
+
+    out_dir = tmp_path / "output"
+    out_dir.mkdir()
+
+    # 1. Hallucinated raw STEP IFC (`IFCBEGINNINGENTITY`, duplicate `DATA;`, missing `END-ISO-10303-21;`)
+    bad_ifc = out_dir / "model.ifc"
+    bad_ifc.write_text(
+        "ISO-10303-21;\nHEADER;\nFILE_SCHEMA(('IFC4'));\nENDSEC;\nDATA;\n"
+        "#1=IFCPROJECT('1');\n#2=IFCBEGINNINGENTITY('IfcSite', #1);\nENDSEC;\nDATA;\n/* PAYLOAD_START */\n",
+        encoding="utf-8",
+    )
+    rep_ifc = audit_directory_local([str(out_dir)], render_visuals=False)
+    assert rep_ifc.ok is False
+    assert any("END-ISO-10303-21" in e or "IFCBEGINNINGENTITY" in e for e in rep_ifc.critical_errors)
+    bad_ifc.unlink()
+
+    # 2. Stub 35-byte .dxf and 58-byte 'Initial Draft' .md inside submission.zip
+    zpath = out_dir / "submission.zip"
+    with zipfile.ZipFile(zpath, "w") as zf:
+        zf.writestr("E-621_wire_schedule.dxf", "0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF")
+        zf.writestr("design_basis.md", "# Design Basis - Building A2\n\nVersion 1.0 - Initial Draft.")
+        zf.writestr("empty_table.csv", "")
+
+    rep_zip = audit_directory_local([str(out_dir)], render_visuals=False)
+    assert rep_zip.ok is False
+    joined_errs = "\n".join(rep_zip.critical_errors)
+    assert "E-621_wire_schedule.dxf" in joined_errs
+    assert "design_basis.md" in joined_errs
+    assert "empty_table.csv" in joined_errs
+
+    # 3. Verify `gemini/gemma-4-26b-a4b-it` resolves to family='gemma' and `<channel|>call:` rescues cleanly
+    prof_g = detect_profile("gemma-4-26b-a4b-it", "gemini/gemma-4-26b-a4b-it")
+    assert prof_g.family == "gemma"
+    rescued, rem = extract_leaked_tool_calls(
+        "<|channel>thought\nPlan step.<channel|>call:bash{command:<|\"|>ls -la<|\"|>}<tool_call|>",
+        valid_tools={"bash"},
+    )
+    assert len(rescued) == 1
+    assert rescued[0]["name"] == "bash"
+    assert rescued[0]["parsed_arguments"] == {"command": "ls -la"}
+

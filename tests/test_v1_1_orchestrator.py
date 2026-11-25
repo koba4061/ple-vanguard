@@ -281,7 +281,7 @@ def _make_mcp_http_handler(
 
 
 def test_v1_1_version_submission_yaml_and_static_prompt_invariants() -> None:
-    assert vanguard.__version__ == "1.2.0"
+    assert vanguard.__version__ == "1.3.0"
     assert vanguard.estimate_call_cost_usd is estimate_call_cost_usd
 
     sub = yaml.safe_load((REPO_ROOT / "submission.yaml").read_text(encoding="utf-8"))
@@ -292,12 +292,13 @@ def test_v1_1_version_submission_yaml_and_static_prompt_invariants() -> None:
         "google-cloud/gemini-4-carbon",
     }
     assert sub["env"] == {
-        "MAX_OUTPUT_TOKENS": "32768",
+        "MAX_OUTPUT_TOKENS": "65536",
         "COMPACT_AT_TOKENS": "68000",
         "VERIFY_MAX_ROUNDS": "2",
         "MAX_AGENT_TURNS": "80",
         "WRAP_UP_TOOL_TURNS": "10",
-        "MAX_TASK_COST_USD": "3.50",
+        "MAX_TASK_COST_USD": "10.00",
+        "ARGON_PRICING_TIER": "standard",
         "FINISH_MARGIN_SEC": "240",
         "ADAPTIVE_EFFORT": "1",
     }
@@ -360,10 +361,10 @@ async def test_estimate_call_cost_usd_argon_tiers_and_all_models(
     await sess.usage("gemini-4-argon", 100_000, 10_000, 60_000)
     assert sess.estimated_cost_usd == pytest.approx(0.372 + 0.186, abs=1e-9)
 
-    # 3. Other Google AI Studio / PLE models
-    # gemini-3.8-flash: $0.50 / $0.05 / $3.00 per 1M
+    # 3. Other Google AI Studio / PLE models (#761530 fixed Pareto rates)
+    # gemini-3.8-flash: $1.50 / $0.15 / $7.50 per 1M
     assert estimate_call_cost_usd("gemini-3.8-flash", 100_000, 20_000, 40_000) == pytest.approx(
-        (60_000 * 0.50 + 40_000 * 0.05 + 20_000 * 3.00) / 1_000_000.0,
+        (60_000 * 1.50 + 40_000 * 0.15 + 20_000 * 7.50) / 1_000_000.0,
         abs=1e-9,
     )
     # gemini-3.5-flash-lite: $0.10 / $0.01 / $0.40 per 1M
@@ -371,14 +372,14 @@ async def test_estimate_call_cost_usd_argon_tiers_and_all_models(
         (50_000 * 0.10 + 50_000 * 0.01 + 50_000 * 0.40) / 1_000_000.0,
         abs=1e-9,
     )
-    # gemini-3.1-pro: $1.25 / $0.125 / $10.00 per 1M (<=200k)
+    # gemini-3.1-pro: $2.00 / $0.20 / $12.00 per 1M (<=200k)
     assert estimate_call_cost_usd("gemini-3.1-pro", 100_000, 10_000, 80_000) == pytest.approx(
-        (20_000 * 1.25 + 80_000 * 0.125 + 10_000 * 10.00) / 1_000_000.0,
+        (20_000 * 2.00 + 80_000 * 0.20 + 10_000 * 12.00) / 1_000_000.0,
         abs=1e-9,
     )
-    # claude-opus-5-5, glm-5.2, gpt-oss-120b, gemma-4-26b, llama-4-maverick
+    # claude-opus-5-5 (#761530: $4.00 / $0.20 / $20.00), glm-5.2, gpt-oss-120b, gemma-4-26b, llama-4-maverick
     assert estimate_call_cost_usd("claude-opus-5-5", 100_000, 10_000, 50_000) == pytest.approx(
-        (50_000 * 4.00 + 50_000 * 0.40 + 10_000 * 20.00) / 1_000_000.0,
+        (50_000 * 4.00 + 50_000 * 0.20 + 10_000 * 20.00) / 1_000_000.0,
         abs=1e-9,
     )
     assert estimate_call_cost_usd("glm-5.2", 100_000, 10_000, 0) == pytest.approx(
@@ -745,3 +746,33 @@ async def test_world_mcp_action_gate_allows_second_pass_when_file_only() -> None
     out = await agent.run()
     assert "read-only context; calc complete" in out
     assert len(fake_openai.recorded_kwargs) == 2
+
+
+def test_gemma_profile_preseeds_65k_context_window_and_proactive_compaction() -> None:
+    """Verifies Gemma 4 pre-seeds 65,536 context window so ContextCompactor triggers at 56,320 (<65,536), while Gemini 4 Carbon stays untouched."""
+    sess_gemma = _MemorySession(instruction="Solve task.", time_limit_sec=1800.0)
+    mc_gemma = ModelClient(
+        model_name="gemma-4-26b",
+        model_api="google-cloud/gemma-4-26b",
+        max_output_tokens=65536,
+        session=sess_gemma,
+        client=_RecordingOpenAI(lambda kw, n: _turn_stream(text="ok")),
+    )
+    agent_gemma = VanguardAgent(sess_gemma, model_client=mc_gemma)
+    assert mc_gemma.output_ceiling == 8192
+    assert mc_gemma.context_window == 65536
+    assert agent_gemma.compactor.threshold_tokens() == 56320
+
+    sess_carbon = _MemorySession(instruction="Solve task.", time_limit_sec=1800.0)
+    mc_carbon = ModelClient(
+        model_name="gemini-4-carbon",
+        model_api="google-cloud/gemini-4-carbon",
+        max_output_tokens=65536,
+        session=sess_carbon,
+        client=_RecordingOpenAI(lambda kw, n: _turn_stream(text="ok")),
+    )
+    agent_carbon = VanguardAgent(sess_carbon, model_client=mc_carbon)
+    assert mc_carbon.output_ceiling == 65536
+    assert mc_carbon.context_window is None
+    assert agent_carbon._select_turn_effort(1) == "high"
+    assert agent_carbon._select_turn_effort(3) == "medium"

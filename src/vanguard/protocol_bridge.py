@@ -197,7 +197,22 @@ def _clamp_seconds(value: Any, cap: int = MAX_TIMEOUT_SEC) -> int:
 
 def encode_frame(message: dict[str, Any]) -> str:
     """Serializes `message` with `ensure_ascii=False` and enforces <= 16 MiB."""
-    frame = json.dumps(message, ensure_ascii=False)
+    min_utf8_len = sum(len(v) for v in message.values() if isinstance(v, str))
+    if min_utf8_len > MAX_FRAME_BYTES:
+        hint = (
+            "write a script via write_file and execute it"
+            if message.get("type") == "exec"
+            else "reduce payload size"
+        )
+        raise TaskError(
+            f"{message.get('type')}: frame exceeds 16 MiB ({MAX_FRAME_BYTES} bytes, >= {min_utf8_len} UTF-8 bytes); {hint}"
+        )
+    try:
+        frame = json.dumps(message, ensure_ascii=False)
+    except MemoryError as exc:
+        raise TaskError(
+            f"{message.get('type')}: frame allocation exceeded memory ({MAX_FRAME_BYTES} bytes limit)"
+        ) from exc
     try:
         raw = frame.encode("utf-8")
     except UnicodeEncodeError:

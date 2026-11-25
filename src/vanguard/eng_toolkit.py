@@ -1822,15 +1822,54 @@ def sync_dual_filesystem_paths(primary_path: str) -> list[str]:
             fs_idx = idx
             break
 
-    if fs_idx is None:
-        return [_norm_path_str(src)]
+    single_root: Path | None = None
+    double_root: Path | None = None
+    rel_parts: tuple[str, ...] = ()
+    is_double = False
 
-    is_double = (fs_idx + 1 < len(parts)) and (parts[fs_idx + 1] == "filesystem")
-    single_root = Path(*parts[: fs_idx + 1])
-    double_root = single_root / "filesystem"
-    rel_parts = parts[fs_idx + 2 :] if is_double else parts[fs_idx + 1 :]
+    if fs_idx is not None:
+        cand_double = (fs_idx + 1 < len(parts)) and (parts[fs_idx + 1] == "filesystem")
+        cand_s = Path(*parts[: fs_idx + 1])
+        cand_d = cand_s / "filesystem"
+        cand_rel = parts[fs_idx + 2 :] if cand_double else parts[fs_idx + 1 :]
+        if cand_rel and cand_s.is_dir() and cand_d.is_dir():
+            single_root = cand_s
+            double_root = cand_d
+            rel_parts = cand_rel
+            is_double = cand_double
+        elif fs_idx >= 1 and parts[fs_idx + 1 :]:
+            parent_root = Path(*parts[:fs_idx])
+            if (
+                parent_root.name != "filesystem"
+                and parent_root.is_dir()
+                and cand_s.is_dir()
+                and not cand_d.is_dir()
+                and ((parent_root / "output").is_dir() or (cand_s / "output").is_dir())
+            ):
+                single_root = parent_root
+                double_root = cand_s
+                rel_parts = parts[fs_idx + 1 :]
+                is_double = True
+    else:
+        cur = src.parent
+        for _ in range(6):
+            if cur == cur.parent:
+                break
+            cand_d = cur / "filesystem"
+            if (
+                cur.name != "filesystem"
+                and cand_d.is_dir()
+                and not (cand_d / "filesystem").is_dir()
+                and ((cur / "output").is_dir() or (cand_d / "output").is_dir())
+            ):
+                single_root = cur
+                double_root = cand_d
+                rel_parts = src.relative_to(cur).parts
+                is_double = False
+                break
+            cur = cur.parent
 
-    if not rel_parts or not (single_root.is_dir() and double_root.is_dir()):
+    if single_root is None or double_root is None or not rel_parts:
         return [_norm_path_str(src)]
 
     target_root = single_root if is_double else double_root

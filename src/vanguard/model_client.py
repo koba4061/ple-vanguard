@@ -54,22 +54,26 @@ def estimate_call_cost_usd(
     ident = (model or "").lower()
 
     if "claude" in ident:
-        in_rate, cache_rate, out_rate = 4.00, 0.40, 20.00
+        in_rate, cache_rate, out_rate = 4.00, 0.20, 20.00
+    elif "gemma" in ident:
+        in_rate, cache_rate, out_rate = 0.15, 0.015, 0.60
     elif "flash-lite" in ident or "lite" in ident:
         in_rate, cache_rate, out_rate = 0.10, 0.01, 0.40
     elif "gemini-3.8-flash" in ident or "flash" in ident:
-        in_rate, cache_rate, out_rate = 0.50, 0.05, 3.00
+        # Official Stage 2 fixed Pareto pricing (#761530): $1.50 / $0.15 / $7.50 per 1M
+        in_rate, cache_rate, out_rate = 1.50, 0.15, 7.50
     elif "3.1-pro" in ident or "gemini-3.1" in ident:
-        tier_mult = 2.0 if in_tok > 200_000 else 1.0
-        in_rate = 1.25 * tier_mult
-        cache_rate = 0.125 * tier_mult
-        out_rate = 10.00 * tier_mult
+        if in_tok > 200_000:
+            in_rate, cache_rate, out_rate = 4.00, 0.40, 18.00
+        else:
+            in_rate, cache_rate, out_rate = 2.00, 0.20, 12.00
     elif "neon" in ident:
         in_rate, cache_rate, out_rate = 3.00, 0.15, 15.00
     elif "hydrogen" in ident:
         in_rate, cache_rate, out_rate = 1.50, 0.075, 7.50
     elif "carbon" in ident or "argon" in ident or "gemini" in ident:
-        # Gemini 4 Carbon / Argon: >200k context doubles input & output pricing
+        # Gemini 4 Carbon / Argon: >200k context doubles input & output pricing.
+        # Production submission.yaml sets ARGON_PRICING_TIER="standard" (#761530: $4.00/$0.20/$20.00).
         tier_mult = 2.0 if in_tok > 200_000 else 1.0
         is_standard = (
             os.environ.get("ARGON_PRICING_TIER", "").strip().lower() == "standard"
@@ -79,18 +83,17 @@ def estimate_call_cost_usd(
             cache_rate = 0.20 * tier_mult
             out_rate = 20.00 * tier_mult
         else:
-            # Nov-30 introductory pricing ($2.00 / $0.10 / $10.00 per 1M)
             in_rate = 2.00 * tier_mult
             cache_rate = 0.10 * tier_mult
             out_rate = 10.00 * tier_mult
     elif "glm" in ident:
-        in_rate, cache_rate, out_rate = 1.40, 0.28, 4.40
-    elif "gemma" in ident:
-        in_rate, cache_rate, out_rate = 0.15, 0.015, 0.60
+        in_rate, cache_rate, out_rate = 1.40, 0.14, 4.40
     elif "gpt-oss" in ident:
-        in_rate, cache_rate, out_rate = 0.09, 0.02, 0.36
+        # #761530: Cached Input = N/A (same rate as uncached input)
+        in_rate, cache_rate, out_rate = 0.09, 0.09, 0.36
     elif "llama" in ident:
-        in_rate, cache_rate, out_rate = 0.35, 0.10, 1.15
+        # #761530: Cached Input = N/A (same rate as uncached input)
+        in_rate, cache_rate, out_rate = 0.35, 0.35, 1.15
     else:
         in_rate, cache_rate, out_rate = 2.00, 0.20, 10.00
 
@@ -195,9 +198,15 @@ class ContextOverflowError(openai.OpenAIError):
 
 
 def strip_think_tags(text: str) -> str:
-    """Strips inline `<think>...</think>` and `<thought>...</thought>` blocks from visible assistant text."""
+    """Strips inline `<think>...</think>`, `<thought>...</thought>`, and Gemma 4 `<|channel>thought...<channel|>` blocks."""
+    cleaned = re.sub(
+        r"<\|channel\|?>thought\b.*?(?:<\|?/channel\|?>|<channel\|>|$)",
+        "",
+        text or "",
+        flags=re.S,
+    )
     return re.sub(
-        r"<(?:think|thought)>.*?(?:</(?:think|thought)>|$)", "", text or "", flags=re.S
+        r"<(?:think|thought)>.*?(?:</(?:think|thought)>|$)", "", cleaned, flags=re.S
     ).strip()
 
 
@@ -324,6 +333,15 @@ def detect_profile(model_name: str, model_api: str = "") -> ModelProfile:
                 }
             ),
         )
+    if "gemma" in ident:
+        return ModelProfile(
+            family="gemma",
+            default_effort=None,
+            strict_drop_params=False,
+            supports_cache_control=False,
+            supports_vision=True,
+            use_responses_api=False,
+        )
     if any(tok in ident for tok in ("gemini", "neon", "carbon", "argon", "hydrogen")):
         is_neon = "neon" in ident
         return ModelProfile(
@@ -363,15 +381,6 @@ def detect_profile(model_name: str, model_api: str = "") -> ModelProfile:
             strict_drop_params=False,
             supports_cache_control=False,
             supports_vision=False,
-            use_responses_api=False,
-        )
-    if "gemma" in ident:
-        return ModelProfile(
-            family="gemma",
-            default_effort=None,
-            strict_drop_params=False,
-            supports_cache_control=False,
-            supports_vision=True,
             use_responses_api=False,
         )
     if "llama" in ident:
@@ -664,7 +673,7 @@ _TRAILING_COMMA_RE = re.compile(r",\s*([}\]])")
 _GEMMA_QUOTE_TOK_RE = re.compile(r'<\|"\|>(.*?)<\|"\|>', flags=re.S)
 _UNQUOTED_KEY_RE = re.compile(r"([{,])\s*([A-Za-z_]\w*)\s*:")
 _LEAKED_CALL_RE = re.compile(
-    r"(?:<\|tool_call\|>\s*call:(?P<g_name>[A-Za-z0-9_.\-:]+)\s*(?P<g_args>\{(?:(?!<\|tool_call\|>).)*?\})\s*<\|/tool_call\|>)"
+    r"(?:(?:<\|tool_call\|?>|(?<=<channel\|>))\s*call:(?P<g_name>[A-Za-z0-9_.\-:]+)\s*(?P<g_args>\{(?:(?!<\|tool_call\|?>).)*?\})\s*(?:<\|/tool_call\|>|<tool_call\|>)?)"
     r"|(?:<(?:tool_call|function_call)>\s*(?:call:(?P<xc_name>[A-Za-z0-9_.\-:]+)\s*(?P<xc_args>\{(?:(?!</(?:tool_call|function_call)>).)*?\})|(?P<x_body>\{(?:(?!</(?:tool_call|function_call)>).)*?\}))\s*</(?:tool_call|function_call)>)"
     r"|(?:```(?:tool_call|function_call|json)\s*(?P<f_body>\{\s*[\"']?(?:name|tool)[\"']?\s*:(?:(?!```).)*?\})\s*```)",
     flags=re.S,
@@ -1248,8 +1257,14 @@ class ModelClient:
             else int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
         )
         self.output_ceiling: int = max(MIN_OUTPUT_TOKENS, int(raw_max))
+        if self.profile.family == "gemma":
+            self.output_ceiling = min(self.output_ceiling, 8192)
         self.last_requested_output: int = self.output_ceiling
-        self.context_window: int | None = None
+        self.context_window: int | None = (
+            int(os.environ.get("VLLM_MAX_MODEL_LEN", "65536"))
+            if self.profile.family == "gemma"
+            else None
+        )
         self.last_prompt_tokens: int = 0
 
         env_effort = (

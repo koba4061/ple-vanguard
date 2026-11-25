@@ -540,6 +540,22 @@ def test_sync_dual_filesystem_paths_bidirectional(tmp_path: Path) -> None:
         tmp_path / "filesystem" / "filesystem" / "site_alpha" / "output" / "nested" / "schedule.csv"
     ).read_bytes() == b"id,val\n1,100\n"
 
+    # 3. Also support (<workdir>, <workdir>/filesystem) layout (/app/files + /app/files/filesystem)
+    w_root = tmp_path / "app" / "files"
+    (w_root / "output").mkdir(parents=True)
+    (w_root / "filesystem").mkdir(parents=True)
+    sheet_pdf = w_root / "output" / "L-101.pdf"
+    sheet_pdf.write_bytes(b"%PDF-1.4\n%test\n%%EOF\n")
+    w_synced = tk.sync_dual_filesystem_paths(str(sheet_pdf))
+    w_mirror = w_root / "filesystem" / "output" / "L-101.pdf"
+    assert len(w_synced) == 2
+    assert w_mirror.is_file()
+    assert w_mirror.read_bytes() == sheet_pdf.read_bytes()
+    w_mirror.write_bytes(b"%PDF-1.4\n%updated\n%%EOF\n")
+    w_back = tk.sync_dual_filesystem_paths(str(w_mirror))
+    assert len(w_back) == 2
+    assert sheet_pdf.read_bytes() == b"%PDF-1.4\n%updated\n%%EOF\n"
+
 
 def test_recalculate_xlsx_via_soffice_and_workbook_inspector(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

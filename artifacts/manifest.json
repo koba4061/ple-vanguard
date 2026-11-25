@@ -1,166 +1,54 @@
 {
   "format": 1,
   "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-  "created": "2026-11-24T09:12:43Z",
+  "created": "2026-11-25T07:32:05Z",
   "harness": {
     "name": "ple-vanguard",
-    "model_api": "google-cloud/gemini-4-neon",
-    "tree": "f535645991ce652e2e8728b486dd861c0cf4b3581ba83a6fb83926ca06bdd6db",
+    "model_api": "google-cloud/gemini-3.8-flash",
+    "tree": "486852008531f23d2757a28a3e229d528ca9d5999c028158368a5508bd7f1d16",
     "files": {
-      ".gitattributes": "100644 6313b56c57848efce05faa7aa7e901ccfc2886ea",
-      ".gitignore": "100644 8e36e55d5152b58bd05b2b619334e270ac5e474b",
-      "LICENSE": "100644 d9a10c0d8e868ebf8da0b3dc95bb0be634c34bfe",
-      "README.md": "100644 0324091c423c030f1878d762a20867b13fe6e534",
-      "requirements.txt": "100644 37116295a50ee4454f77a326ce4988fd2738dd79",
+      ".gitattributes": "100755 6313b56c57848efce05faa7aa7e901ccfc2886ea",
+      ".gitignore": "100755 8e36e55d5152b58bd05b2b619334e270ac5e474b",
+      "LICENSE": "100755 d9a10c0d8e868ebf8da0b3dc95bb0be634c34bfe",
+      "README.md": "100755 39a80600120f9c7091115bf4a427a3416b4ecbae",
+      "requirements.txt": "100755 37116295a50ee4454f77a326ce4988fd2738dd79",
       "scripts/preflight_local.py": "100755 0e50c1541ac3be7548e3552235e2d5f182f1dcb5",
-      "serve.py": "100644 6972459b822eaa05eebf5d216e52a2ab6899a359",
+      "serve.py": "100755 6972459b822eaa05eebf5d216e52a2ab6899a359",
       "src/__init__.py": "100755 de9851bc08bf5e26b08911884aa448123f35d561",
-      "src/vanguard/__init__.py": "100755 42b2127f95f0d73b1450e584bb600d71b9d1a3fa",
-      "src/vanguard/agent_loop.py": "100755 b721341dce045a91cb0a2a6a676d45820e84c31e",
+      "src/vanguard/__init__.py": "100755 cea7b4a1adbdbd83d42a73f4cef6dabe60fd0092",
+      "src/vanguard/agent_loop.py": "100755 fac74c4b0b690460f9c703135fba5ecc941bad0c",
       "src/vanguard/challenger.py": "100755 53126186dbee977483ac4f8ffa7e262e0091ee5b",
-      "src/vanguard/container_audit.py": "100755 703fdea66299268c6cec1d2443f9d26a6919a154",
+      "src/vanguard/container_audit.py": "100755 44b01d55f240f0fb6e28e39a45cd7a898706fb49",
       "src/vanguard/context_compactor.py": "100755 db31106fa8ec6edab130eb14ec84060b723a491c",
-      "src/vanguard/eng_toolkit.py": "100755 98fbd65d79c527c728d6c15ca4bdfd850c4d41bd",
+      "src/vanguard/eng_toolkit.py": "100755 574cc662ea9d29adcd6ec05fd3338baa046cdb77",
       "src/vanguard/mcp_supervisor.py": "100755 83c6a2d467bb002e6dbabafca0ac040c7ebb2083",
-      "src/vanguard/model_client.py": "100755 72ec2faa398713ff1377164aa5029f9a823d793d",
-      "src/vanguard/prompts.py": "100755 efb5b5768ac9ac02afce7603fdbe81d8995e4afc",
-      "src/vanguard/protocol_bridge.py": "100755 96b8547b83ab8067afd4cfb6f273d3ed384b5cb3",
-      "submission.yaml": "100644 125c1dff65869b56b94af539b3e7dfda77207386",
+      "src/vanguard/model_client.py": "100755 ed6060747fd4ce8693411d01802c23aad41f9ee6",
+      "src/vanguard/prompts.py": "100755 ed168de21bf42369600e343072af76c33b091ec9",
+      "src/vanguard/protocol_bridge.py": "100755 fc3385cd222d63db5a0e0de6e4b0a6ddd76aee73",
+      "submission.yaml": "100755 d3294d17fa672b0d0348154b71844d947c4532ca",
       "tests/test_core_transport_and_context.py": "100755 50a553d24148c1335cfbc207d1b0867cddf077b3",
       "tests/test_e2e_agent_loop.py": "100755 cf2596f0eb24c3292276ed5f2a63c30abfdb13be",
-      "tests/test_eng_toolkit.py": "100755 186d5c6e1897500e187ac2d0a91bbe7847b3c81e",
-      "tests/test_v1_1_orchestrator.py": "100755 a7d905499e5fbb95dc7f6159d50132799d116690",
+      "tests/test_eng_toolkit.py": "100755 ca819975b633f5d0a951593e831f034b084bad88",
+      "tests/test_v1_1_orchestrator.py": "100755 6cde0e7e4781ef2bcf1b17196b6373fcb486ea62",
       "tests/test_v1_1_solvers_and_audit.py": "100755 77e579444a7cb0019a10d0edbd77725698a987e7",
-      "tests/test_v1_2_cross_family_and_wmcp.py": "100755 d7204fa3e046bf008fda02122a91f41d8cf4f374",
-      "tests/test_verification_and_prompts.py": "100755 e1d4ed8a680b9f5841a5619a0fa10a8b2bf28f14"
+      "tests/test_v1_2_cross_family_and_wmcp.py": "100755 a2bdf9dd7427ee8d209204b66ab905c0f2d71335",
+      "tests/test_verification_and_prompts.py": "100755 94069dc6f18bd454d2185a0818c77af43a4ec582"
     },
-    "commit": "482e67a957ce9d23370c2fb05eebeddfcd617c49",
+    "commit": "3437c7b126ea90694e7bc8f98b54430f601c9bdb",
     "dirty": true
   },
   "tasks": {
-    "data-center-site-model": {
+    "cooling-water-flush-plan": {
       "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "prod_b01_ifc_wind_20261123_113320",
-      "trial": "data-center-site-model__AyWdCGA",
-      "ended": "ok",
-      "reward": 1.0,
-      "tree": "9ad0738aaa16a53fa60203213bfc9fc6bef461ddf24150290f3d22ef40bd9bf4",
-      "files": {
-        "app/files/frontier__DCBim__p6_002/submission/model.ifc": "b10d423b0bac9d67a55802dda5e3378bc47720ca"
-      },
-      "final_message": "b707557fb2922872e525130954fa54253715a6f7",
-      "deleted": [],
-      "skipped": []
-    },
-    "wind-diaphragm-shear": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "prod_b01_ifc_wind_20261123_113320",
-      "trial": "wind-diaphragm-shear__8nP9HtQ",
-      "ended": "ok",
-      "reward": 0.022222,
-      "tree": "9ad0738aaa16a53fa60203213bfc9fc6bef461ddf24150290f3d22ef40bd9bf4",
-      "files": {
-        "filesystem/final_batch4__structural_task5_wind_diaphragm_shear__blind/output/submission.zip": "27e316f762836b12eea04c2856172f7611130801"
-      },
-      "final_message": "75275f70be1f0aa6dadbeec12ed6f44c649d5ab6",
-      "deleted": [],
-      "skipped": []
-    },
-    "data-hall-mep-routing": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "prod_w1_4gb5_flashlite_20261123_125312",
-      "trial": "data-hall-mep-routing__XchGR2f",
+      "run": "prod_w4_highroi4_38flash_20261123_162848",
+      "trial": "cooling-water-flush-plan__vFfCcPk",
       "ended": "ok",
       "reward": 0.0,
-      "tree": "20352255b7a8dc854fd1da55c6cb85476ae76516831c8b3d868a258735217c37",
+      "tree": "9760a453fccc97620aaa17400b14a23265950b32c4987cfc66f1bafd3ee41b99",
       "files": {
-        "app/files/dc_model__hall_seed000_d000__mep_routing/output/solution.py": "cd833926b029c39128128b785e946787402aa417"
+        "filesystem/final_batch4__mechanical_task5_pcw_flush_mop__blind/output/submission.zip": "2af6329fdcd4fb83399ab8775591dbe70a9152be"
       },
-      "final_message": "7070dce8e923a16856dba86e3a4766b712c43219",
-      "deleted": [],
-      "skipped": []
-    },
-    "data-hall-mep-routing-offset": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "prod_w1_4gb5_flashlite_20261123_125312",
-      "trial": "data-hall-mep-routing-offset__w65wj9m",
-      "ended": "ok",
-      "reward": 0.0,
-      "tree": "20352255b7a8dc854fd1da55c6cb85476ae76516831c8b3d868a258735217c37",
-      "files": {
-        "app/files/dc_model__hall_seed005_d100__mep_routing/output/solution.py": "f6bab0287e1686942d976eb47c958483c919aa36"
-      },
-      "final_message": "6979160ae06ea9fd364ca70faa236dcbbe3bb5b2",
-      "deleted": [],
-      "skipped": []
-    },
-    "fire-test-validation-memo": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "prod_w1_4gb5_flashlite_20261123_125312",
-      "trial": "fire-test-validation-memo__vwWH7Nz",
-      "ended": "ok",
-      "reward": 1.0,
-      "tree": "20352255b7a8dc854fd1da55c6cb85476ae76516831c8b3d868a258735217c37",
-      "files": {
-        "app/files/output/CFDME-2025-041_Validation_Memo.docx": "2e5509ded2aac475c1fe79c16977c6f66763804f"
-      },
-      "final_message": "e8083b16f713388f7d560b81afafdcc7f2e79837",
-      "deleted": [],
-      "skipped": []
-    },
-    "foundation-strategy": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "prod_w23_12slim_flashlite_20261123_132226",
-      "trial": "foundation-strategy__bWEVwGA",
-      "ended": "ok",
-      "reward": 0.08125,
-      "tree": "20352255b7a8dc854fd1da55c6cb85476ae76516831c8b3d868a258735217c37",
-      "files": {
-        "filesystem/dc_structural__foundation_strategy__blind/output/submission.zip": "619a7d548d787c6f7275a24e67ef5cd3d30db6b8"
-      },
-      "final_message": "b394b6cbb26eec22ec361840de3c6462db3603da",
-      "deleted": [],
-      "skipped": []
-    },
-    "frame-extension-method": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "prod_w23_12slim_flashlite_20261123_132226",
-      "trial": "frame-extension-method__Jvk6KwL",
-      "ended": "ok",
-      "reward": 0.1983,
-      "tree": "20352255b7a8dc854fd1da55c6cb85476ae76516831c8b3d868a258735217c37",
-      "files": {
-        "filesystem/field_eng__constructability_4d__blind/output/submission.zip": "45c65acd1e9bb4c1cf6aed71cc2cd25739f942fc"
-      },
-      "final_message": "aeb51849fd2b4038f92da163253ee6e90c1b72a4",
-      "deleted": [],
-      "skipped": []
-    },
-    "mv-conveyance-study": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "prod_w23_12slim_flashlite_20261123_132226",
-      "trial": "mv-conveyance-study__xodH5dS",
-      "ended": "ok",
-      "reward": 0.01931,
-      "tree": "20352255b7a8dc854fd1da55c6cb85476ae76516831c8b3d868a258735217c37",
-      "files": {
-        "filesystem/final_batch4__electrical_task12_conveyance_study__blind/output/submission.zip": "b49f67ca28557de40fd8b4cb0c857ee9587f6749"
-      },
-      "final_message": "4d63b46b5ce7b74c85d9db4c02e919602cc01a82",
-      "deleted": [],
-      "skipped": []
-    },
-    "roof-deck-design": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "prod_w23_12slim_flashlite_20261123_132226",
-      "trial": "roof-deck-design__bGAur6d",
-      "ended": "ok",
-      "reward": 0.052381,
-      "tree": "20352255b7a8dc854fd1da55c6cb85476ae76516831c8b3d868a258735217c37",
-      "files": {
-        "filesystem/final_batch4__structural_task7_roof_deck_design__blind/output/submission.zip": "e7de72a443fec22bf3e55f5b2311c10d87baaa22"
-      },
-      "final_message": "4eb100a3afab248d7637980a3459b256a6b3165a",
+      "final_message": "ce8cedba31b382461b611a072c45c94cbe882b49",
       "deleted": [],
       "skipped": []
     },
@@ -175,6 +63,53 @@
         "filesystem/final_batch4__electrical_task17_ec_0205_d100__blind/output/submission.zip": "715e1c5e3f36a32f01b2d8b684026fc3902d8850"
       },
       "final_message": "75275f70be1f0aa6dadbeec12ed6f44c649d5ab6",
+      "deleted": [],
+      "skipped": []
+    },
+    "eor-review-corrections": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "prod_w4_highroi4_38flash_20261123_162848",
+      "trial": "eor-review-corrections__WVhyh3V",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "9760a453fccc97620aaa17400b14a23265950b32c4987cfc66f1bafd3ee41b99",
+      "files": {
+        "filesystem/dc_structural__eor_revision__blind/output/submission.zip": "cbd9e1826ba04fe9b39d1b0124690db3564363c1"
+      },
+      "final_message": "17ab11cd841cff716615fb00209db0d3bc9a9d51",
+      "deleted": [],
+      "skipped": []
+    },
+    "heat-rejection-life-cycle-cost": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "prod_w3b_boost4_38flash_20261123_142311",
+      "trial": "heat-rejection-life-cycle-cost__wENwNEE",
+      "ended": "ok",
+      "reward": 0.0,
+      "tree": "86459be9fe32aaf36625bd44c74899050d7d1023ebadb9b19c47afaad4550f87",
+      "files": {
+        "filesystem/final_batch4__mechanical_task3_ct_heat_lcc__blind/output/submission.zip": "82b3a860fb370c634d7f1f150e44179ebf14fa36"
+      },
+      "final_message": "cc8f2296df4f5f2fb772ea0c910ecb723ea1bd84",
+      "deleted": [],
+      "skipped": []
+    },
+    "landscape-sheet-revision": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "prod_w4_highroi4_38flash_20261123_162848",
+      "trial": "landscape-sheet-revision__3JuuS3V",
+      "ended": "ok",
+      "reward": 1.0,
+      "tree": "9760a453fccc97620aaa17400b14a23265950b32c4987cfc66f1bafd3ee41b99",
+      "files": {
+        "app/files/filesystem/output/memo_to_callaway.docx": "18787454491e131eef7381c9d6017dadab080f31",
+        "app/files/filesystem/output/memo_to_callaway.md": "205e75671f655c7c349433dc65a153ca4a3ec0f2",
+        "app/files/filesystem/output/memo_to_callaway.pdf": "8d41c7b468f886febc15f9620eaa06a36ba2acb6",
+        "app/files/output/memo_to_callaway.docx": "18787454491e131eef7381c9d6017dadab080f31",
+        "app/files/output/memo_to_callaway.md": "205e75671f655c7c349433dc65a153ca4a3ec0f2",
+        "app/files/output/memo_to_callaway.pdf": "8d41c7b468f886febc15f9620eaa06a36ba2acb6"
+      },
+      "final_message": "28d47874c749f0b6fe01680684465d89cf72ca7d",
       "deleted": [],
       "skipped": []
     },
@@ -206,78 +141,19 @@
       "deleted": [],
       "skipped": []
     },
-    "cooling-water-flush-plan": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "prod_w4_highroi4_38flash_20261123_162848",
-      "trial": "cooling-water-flush-plan__vFfCcPk",
-      "ended": "ok",
-      "reward": 0.0,
-      "tree": "9760a453fccc97620aaa17400b14a23265950b32c4987cfc66f1bafd3ee41b99",
-      "files": {
-        "filesystem/final_batch4__mechanical_task5_pcw_flush_mop__blind/output/submission.zip": "2af6329fdcd4fb83399ab8775591dbe70a9152be"
-      },
-      "final_message": "ce8cedba31b382461b611a072c45c94cbe882b49",
-      "deleted": [],
-      "skipped": []
-    },
-    "heat-rejection-life-cycle-cost": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "prod_w4_highroi4_38flash_20261123_162848",
-      "trial": "heat-rejection-life-cycle-cost__HbGyJLM",
-      "ended": "ok",
-      "reward": 0.0,
-      "tree": "9760a453fccc97620aaa17400b14a23265950b32c4987cfc66f1bafd3ee41b99",
-      "files": {
-        "filesystem/final_batch4__mechanical_task3_ct_heat_lcc__blind/output/submission.zip": "6fa8b86efba960abfadad06cd176c5f49565e553"
-      },
-      "final_message": "f8a967ab7a1aaa227fbd035e799e5913698d5723",
-      "deleted": [],
-      "skipped": []
-    },
-    "landscape-sheet-revision": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "prod_w4_highroi4_38flash_20261123_162848",
-      "trial": "landscape-sheet-revision__3JuuS3V",
+    "fire-test-validation-memo": {
+      "run": "prod_v130_38flash_uniform3_20261125_160504",
+      "trial": "fire-test-validation-memo__YWumyuJ",
       "ended": "ok",
       "reward": 1.0,
-      "tree": "9760a453fccc97620aaa17400b14a23265950b32c4987cfc66f1bafd3ee41b99",
-      "files": {
-        "app/files/filesystem/output/memo_to_callaway.docx": "18787454491e131eef7381c9d6017dadab080f31",
-        "app/files/filesystem/output/memo_to_callaway.md": "205e75671f655c7c349433dc65a153ca4a3ec0f2",
-        "app/files/filesystem/output/memo_to_callaway.pdf": "8d41c7b468f886febc15f9620eaa06a36ba2acb6",
-        "app/files/output/memo_to_callaway.docx": "18787454491e131eef7381c9d6017dadab080f31",
-        "app/files/output/memo_to_callaway.md": "205e75671f655c7c349433dc65a153ca4a3ec0f2",
-        "app/files/output/memo_to_callaway.pdf": "8d41c7b468f886febc15f9620eaa06a36ba2acb6"
-      },
-      "final_message": "28d47874c749f0b6fe01680684465d89cf72ca7d",
-      "deleted": [],
-      "skipped": []
-    },
-    "division-26-specifications": {
-      "run": "prod_v120_neon_standalone3_20261124_165643",
-      "trial": "division-26-specifications__q36yD3p",
-      "ended": "ok",
-      "reward": 0.16986,
-      "tree": "f535645991ce652e2e8728b486dd861c0cf4b3581ba83a6fb83926ca06bdd6db",
+      "tree": "486852008531f23d2757a28a3e229d528ca9d5999c028158368a5508bd7f1d16",
       "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {
-        "filesystem/final_batch4__electrical_task8_electrical_specs__blind/output/submission.zip": "a9be5b50c13f26552f6d12cd93c622af5d2d4706"
+        "app/files/Projects/CFDME-2025-041_Ocotillo_WUI/Reports/CFDME-2025-041_validation_memo.docx": "726b7a3dfa70e24d4c04fe42662609b8ef1fab2e",
+        "app/files/output/CFDME-2025-041_validation_memo.docx": "726b7a3dfa70e24d4c04fe42662609b8ef1fab2e",
+        "app/files/output/validation_memo.docx": "726b7a3dfa70e24d4c04fe42662609b8ef1fab2e"
       },
-      "final_message": "a6d3584732e2c535a12c5eb19c0b2c5a67d56382",
-      "deleted": [],
-      "skipped": []
-    },
-    "eor-review-corrections": {
-      "run": "prod_v120_neon_standalone3_20261124_165643",
-      "trial": "eor-review-corrections__i2S6TqP",
-      "ended": "ok",
-      "reward": 0.153725,
-      "tree": "f535645991ce652e2e8728b486dd861c0cf4b3581ba83a6fb83926ca06bdd6db",
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "files": {
-        "filesystem/dc_structural__eor_revision__blind/output/submission.zip": "f43da743b3ed27497447464b7d50d5a3a8d2ea25"
-      },
-      "final_message": "75275f70be1f0aa6dadbeec12ed6f44c649d5ab6",
+      "final_message": "8ee3cf3a45cc518de3b132c03525965036b79b47",
       "deleted": [],
       "skipped": []
     }

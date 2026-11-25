@@ -104,6 +104,7 @@ class AuditReport:
 
 # === BEGIN_STANDALONE_AUDIT_ENGINE ===
 import ast as _ast
+import csv as _csv
 import hashlib as _hashlib
 import io as _io
 import json as _json
@@ -611,16 +612,43 @@ def _audit_single_xlsx(path: str, recalc_dir: str, display_name: str | None = No
     return critical_errors, warnings, xlsx_issues
 
 
-def _audit_dxf_file(path: str, renders_dir: str, render_visuals: bool) -> tuple[list[str], list[str], list[str], list[str]]:
+def _audit_dxf_file(path: str, renders_dir: str, render_visuals: bool, display_name: str | None = None) -> tuple[list[str], list[str], list[str], list[str]]:
     """Return (critical_errors, warnings, cad_bim_issues, rendered_pngs) for a .dxf file."""
+    label = display_name or path
     crit: list[str] = []
     warns: list[str] = []
     cad_issues: list[str] = []
     pngs: list[str] = []
 
     try:
+        with open(path, "rb") as f:
+            raw_dxf = f.read(2 * 1024 * 1024)
+        file_sz = _os.path.getsize(path)
+        if file_sz < 120:
+            msg = (
+                f"Empty/stub DXF deliverable {label} ({file_sz} B): contains no engineering drawing "
+                "geometry or schedule entities — build real CAD entities (LWPOLYLINE/LINE/TEXT/MTEXT) via ezdxf."
+            )
+            cad_issues.append(msg)
+            crit.append(msg)
+            return crit, warns, cad_issues, pngs
+    except OSError as exc:
+        msg = f"Unreadable DXF file {label}: {exc}"
+        cad_issues.append(msg)
+        crit.append(msg)
+        return crit, warns, cad_issues, pngs
+
+    try:
         import ezdxf  # type: ignore
     except ImportError:
+        dxf_upper = raw_dxf.decode("latin-1", errors="ignore").upper()
+        if not _re.search(
+            r"\b(?:LINE|LWPOLYLINE|POLYLINE|CIRCLE|ARC|TEXT|MTEXT|INSERT|SOLID|HATCH|DIMENSION|LEADER|3DFACE|MESH)\b",
+            dxf_upper,
+        ):
+            msg = f"Empty DXF deliverable {label}: contains zero recognizable CAD entity records."
+            cad_issues.append(msg)
+            crit.append(msg)
         return crit, warns, cad_issues, pngs
 
     try:
@@ -628,16 +656,26 @@ def _audit_dxf_file(path: str, renders_dir: str, render_visuals: bool) -> tuple[
         auditor = doc.audit()
         if auditor.has_errors:
             err_Samples = [str(e) for e in auditor.errors[:5]]
-            msg = f"DXF audit failed ({len(auditor.errors)} error(s)) in {path}: {'; '.join(err_Samples)}"
+            msg = f"DXF audit failed ({len(auditor.errors)} error(s)) in {label}: {'; '.join(err_Samples)}"
             cad_issues.append(msg)
             crit.append(msg)
         if auditor.fixes:
-            fix_msg = f"DXF audit noted {len(auditor.fixes)} minor fixable notice(s) in {path}"
+            fix_msg = f"DXF audit noted {len(auditor.fixes)} minor fixable notice(s) in {label}"
             cad_issues.append(fix_msg)
             warns.append(fix_msg)
+        total_entities = len(doc.modelspace()) + sum(
+            len(lyt) for lyt in doc.layouts if lyt.name.lower() != "model"
+        )
+        if total_entities == 0:
+            e_msg = (
+                f"Empty DXF drawing {label}: contains 0 modelspace/paperspace CAD entities "
+                "(stub file — draw actual plan geometry/schedule entities before packaging)."
+            )
+            cad_issues.append(e_msg)
+            crit.append(e_msg)
         insunits = doc.header.get("$INSUNITS", 0)
         if insunits == 0:
-            u_msg = f"DXF {path} has $INSUNITS=0 (Unitless); confirm drawing coordinate scale."
+            u_msg = f"DXF {label} has $INSUNITS=0 (Unitless); confirm drawing coordinate scale."
             warns.append(u_msg)
 
         if render_visuals:
@@ -649,7 +687,7 @@ def _audit_dxf_file(path: str, renders_dir: str, render_visuals: bool) -> tuple[
                 from ezdxf.addons.drawing.matplotlib import MatplotlibBackend  # type: ignore
 
                 _os.makedirs(renders_dir, exist_ok=True)
-                stem_hash = _hashlib.md5(path.encode("utf-8", errors="replace")).hexdigest()[:6]
+                stem_hash = _hashlib.md5(label.encode("utf-8", errors="replace")).hexdigest()[:6]
                 stem = _Path(path).stem
                 out_png = _os.path.join(renders_dir, f"{stem}_{stem_hash}_dxf.png")
                 fig = plt.figure(figsize=(10, 8), dpi=200)
@@ -662,9 +700,9 @@ def _audit_dxf_file(path: str, renders_dir: str, render_visuals: bool) -> tuple[
                 if _os.path.isfile(out_png) and _os.path.getsize(out_png) > 0:
                     pngs.append(out_png)
             except Exception as render_exc:
-                warns.append(f"DXF visual render skipped for {path}: {render_exc}")
+                warns.append(f"DXF visual render skipped for {label}: {render_exc}")
     except Exception as exc:
-        msg = f"DXF corrupt or unreadable ({path}): {exc}"
+        msg = f"DXF corrupt or unreadable ({label}): {exc}"
         cad_issues.append(msg)
         crit.append(msg)
 
@@ -691,22 +729,52 @@ def _audit_python_file(path: str, display_name: str | None = None) -> list[str]:
         return [f"Unreadable Python deliverable {label}: {exc}"]
 
 
-def _audit_ifc_file(path: str) -> tuple[list[str], list[str], list[str]]:
+def _audit_ifc_file(path: str, display_name: str | None = None) -> tuple[list[str], list[str], list[str]]:
     """Return (critical_errors, warnings, cad_bim_issues) for an .ifc file."""
+    label = display_name or path
     crit: list[str] = []
     warns: list[str] = []
     cad_issues: list[str] = []
 
     try:
         with open(path, "rb") as f:
-            head = f.read(4096)
+            raw_ifc = f.read(32 * 1024 * 1024)
+        head = raw_ifc[:4096]
         if b"ISO-10303-21" not in head and b"ifcXML" not in head:
-            msg = f"IFC file {path} lacks ISO-10303-21 / ifcXML header."
+            msg = f"IFC file {label} lacks ISO-10303-21 / ifcXML header."
             cad_issues.append(msg)
             crit.append(msg)
             return crit, warns, cad_issues
+        if b"ISO-10303-21" in head:
+            txt_upper = raw_ifc.decode("latin-1", errors="ignore").upper()
+            if "END-ISO-10303-21;" not in txt_upper:
+                msg = (
+                    f"IFC file {label} is truncated or malformed STEP: missing 'END-ISO-10303-21;' footer."
+                )
+                cad_issues.append(msg)
+                crit.append(msg)
+            if len(_re.findall(r"(?m)^\s*DATA\s*;", txt_upper)) > 1 or "PAYLOAD_START" in txt_upper:
+                msg = (
+                    f"IFC file {label} contains multiple DATA; sections or raw JSON comment payloads "
+                    "(use ifcopenshell or eng_toolkit.create_ifc4_project_skeleton / add_ifc_extruded_box)."
+                )
+                cad_issues.append(msg)
+                crit.append(msg)
+            bad_step_ent = _re.search(
+                r"\b(IFCBEGINNINGENTITY|IFCAPPLICATIONDEFINITION|IFCRELATIONSHIP)\s*\(",
+                txt_upper,
+            )
+            if bad_step_ent:
+                msg = (
+                    f"IFC file {label} instantiates invalid/hallucinated STEP entity "
+                    f"{bad_step_ent.group(1)!r} (use ifcopenshell or eng_toolkit IFC4 helpers)."
+                )
+                cad_issues.append(msg)
+                crit.append(msg)
+            if crit:
+                return crit, warns, cad_issues
     except Exception as exc:
-        msg = f"Failed reading IFC file {path}: {exc}"
+        msg = f"Failed reading IFC file {label}: {exc}"
         cad_issues.append(msg)
         crit.append(msg)
         return crit, warns, cad_issues
@@ -714,6 +782,23 @@ def _audit_ifc_file(path: str) -> tuple[list[str], list[str], list[str]]:
     try:
         import ifcopenshell  # type: ignore
     except ImportError:
+        if b"ISO-10303-21" in head:
+            txt_upper = raw_ifc.decode("latin-1", errors="ignore").upper()
+            if "IFCPROJECT(" not in txt_upper:
+                m1 = f"IFC file {label} contains no IfcProject entity."
+                cad_issues.append(m1)
+                crit.append(m1)
+            if "IFCSITE(" not in txt_upper and "IFCBUILDING(" not in txt_upper:
+                m2 = f"IFC file {label} contains neither IfcSite nor IfcBuilding spatial root."
+                cad_issues.append(m2)
+                crit.append(m2)
+            if "IFCPRODUCTDEFINITIONSHAPE(" not in txt_upper:
+                m3 = (
+                    f"IFC file {label} contains zero IfcProductDefinitionShape 3D geometry representations "
+                    "(skeleton-only IFC written without physical geometry)."
+                )
+                cad_issues.append(m3)
+                crit.append(m3)
         return crit, warns, cad_issues
 
     try:
@@ -908,12 +993,145 @@ def _audit_docx_file(path: str, recalc_dir: str, renders_dir: str, render_visual
     return crit, warns, pngs
 
 
+def _find_sibling_templates_dir(deliverable_path: str) -> _Path | None:
+    """Locate `<proj>/templates/` directory adjacent to `<proj>/output/submission.zip` if present."""
+    cur = _Path(deliverable_path).parent
+    for _ in range(4):
+        cand = cur / "templates"
+        try:
+            if cand.is_dir():
+                return cand
+        except OSError:
+            pass
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def _extract_xlsx_sheet_names_stdlib(xlsx_bytes: bytes) -> list[str]:
+    """Extract ordered worksheet names from `xl/workbook.xml` via pure Python stdlib."""
+    names: list[str] = []
+    try:
+        with _zipfile.ZipFile(_io.BytesIO(xlsx_bytes), "r") as xzf:
+            if "xl/workbook.xml" not in xzf.namelist():
+                return names
+            root = _ET.fromstring(xzf.read("xl/workbook.xml"))
+            for elem in root.iter():
+                if elem.tag.endswith("sheet"):
+                    nm = elem.attrib.get("name")
+                    if nm:
+                        names.append(nm)
+    except Exception:
+        return []
+    return names
+
+
+def _audit_template_member_parity(
+    tpl_dir: _Path | None,
+    zip_path: str,
+    member_name: str,
+    raw_bytes: bytes,
+) -> tuple[list[str], list[str]]:
+    """Task-agnostic parity check between a deliverable member and workspace `templates/` schemas."""
+    crit: list[str] = []
+    warns: list[str] = []
+    bname = _posixpath.basename(member_name.rstrip("/"))
+    stem, ext = _posixpath.splitext(bname)
+    ext = ext.lower()
+
+    if ext == ".json" and not bname.lower().endswith(".schema.json"):
+        try:
+            sub_obj = _json.loads(raw_bytes.decode("utf-8-sig"))
+        except Exception as exc:
+            crit.append(f"Invalid JSON in deliverable {zip_path}::{member_name}: {exc}")
+            return crit, warns
+        if tpl_dir is not None and isinstance(sub_obj, dict):
+            tpl_json = tpl_dir / bname
+            if tpl_json.is_file():
+                try:
+                    tpl_obj = _json.loads(tpl_json.read_text(encoding="utf-8-sig"))
+                    if isinstance(tpl_obj, dict):
+                        missing_keys = [k for k in tpl_obj.keys() if k not in sub_obj]
+                        if missing_keys:
+                            crit.append(
+                                f"Template JSON key mismatch in {zip_path}::{member_name}: "
+                                f"missing required top-level key(s) {missing_keys[:10]} from {tpl_json}. "
+                                f"Load {tpl_json} and preserve all template keys!"
+                            )
+                except Exception:
+                    pass
+
+    elif ext == ".csv":
+        txt_csv = raw_bytes.decode("utf-8", errors="replace")
+        if txt_csv.startswith("\ufeff"):
+            warns.append(
+                f"UTF-8 BOM detected at start of CSV {zip_path}::{member_name}; save with encoding='utf-8' (no BOM)."
+            )
+            txt_csv = txt_csv.lstrip("\ufeff")
+        try:
+            rows = list(_csv.reader(_io.StringIO(txt_csv)))
+        except Exception as exc:
+            crit.append(f"Malformed CSV in {zip_path}::{member_name}: {exc}")
+            return crit, warns
+        if not rows or not any(c.strip() for c in rows[0]):
+            crit.append(f"Empty CSV header in {zip_path}::{member_name}.")
+            return crit, warns
+        header = [c.strip() for c in rows[0]]
+        if any(c.startswith("Unnamed:") for c in header):
+            crit.append(
+                f"Pandas index column ('Unnamed: 0') leaked into CSV {zip_path}::{member_name}; "
+                "re-export with index=False!"
+            )
+        if tpl_dir is not None:
+            tpl_schema = tpl_dir / f"{stem}.schema.json"
+            if tpl_schema.is_file():
+                try:
+                    sch = _json.loads(tpl_schema.read_text(encoding="utf-8-sig"))
+                    item_sch = sch.get("items") if isinstance(sch, dict) and isinstance(sch.get("items"), dict) else sch
+                    req_cols = item_sch.get("required") if isinstance(item_sch, dict) else None
+                    if isinstance(req_cols, list) and req_cols:
+                        hdr_fold = {c.casefold() for c in header}
+                        missing_cols = [str(rc) for rc in req_cols if str(rc).strip().casefold() not in hdr_fold]
+                        if missing_cols:
+                            crit.append(
+                                f"CSV header mismatch in {zip_path}::{member_name} against {tpl_schema}: "
+                                f"missing required column(s) {missing_cols[:10]} (found {header[:12]})."
+                            )
+                except Exception:
+                    pass
+
+    elif ext == ".xlsx" and tpl_dir is not None:
+        tpl_xlsx = tpl_dir / bname
+        if not tpl_xlsx.is_file():
+            alt_tpl = tpl_dir / f"{stem}_template.xlsx"
+            if alt_tpl.is_file():
+                tpl_xlsx = alt_tpl
+        if tpl_xlsx.is_file():
+            try:
+                tpl_sheets = _extract_xlsx_sheet_names_stdlib(tpl_xlsx.read_bytes())
+                sub_sheets = _extract_xlsx_sheet_names_stdlib(raw_bytes)
+                if tpl_sheets and sub_sheets:
+                    missing_sheets = [s for s in tpl_sheets if s not in sub_sheets]
+                    if missing_sheets:
+                        crit.append(
+                            f"Template XLSX sheet mismatch in {zip_path}::{member_name}: "
+                            f"missing required worksheet(s) {missing_sheets} from {tpl_xlsx} "
+                            f"(submitted sheets: {sub_sheets}). Start from {tpl_xlsx}!"
+                        )
+            except Exception:
+                pass
+
+    return crit, warns
+
+
 def _audit_zip_archive(path: str, recalc_dir: str) -> tuple[list[str], list[str], list[str], list[str]]:
     """Verify .zip archive integrity, list members, and inspect embedded .xlsx/.odt/collisions."""
     crit: list[str] = []
     warns: list[str] = []
     xlsx_issues: list[str] = []
     members: list[str] = []
+    tpl_dir = _find_sibling_templates_dir(path)
 
     try:
         with _zipfile.ZipFile(path, "r") as zf:
@@ -929,6 +1147,17 @@ def _audit_zip_archive(path: str, recalc_dir: str) -> tuple[list[str], list[str]
             file_members = [m for m in members if not m.endswith("/")]
             if not file_members:
                 crit.append(f"Empty .zip archive {path}: contains only directory entries and 0 files.")
+            else:
+                norm_files = [m.replace("\\", "/").lstrip("/") for m in file_members]
+                root_level_files = [m for m in norm_files if "/" not in m]
+                top_prefixes = {m.split("/", 1)[0].lower() for m in norm_files if "/" in m}
+                if not root_level_files and len(top_prefixes) == 1:
+                    only_top = next(iter(top_prefixes))
+                    if only_top in {"submission", "output", "deliverables"}:
+                        crit.append(
+                            f"Nested wrapper folder '{only_top}/' inside .zip {path}: "
+                            "all files are nested one directory too deep; zip deliverable files at archive root level!"
+                        )
 
             for m in members:
                 norm_m = m.rstrip("/")
@@ -948,6 +1177,71 @@ def _audit_zip_archive(path: str, recalc_dir: str) -> tuple[list[str], list[str]
                         f"Unreadable LibreOffice format {ext!r} inside {path} ({norm_m}): "
                         "graders cannot extract text from .odt/.ods/.odp; convert to .docx/.xlsx/.pdf."
                     )
+
+                if not m.endswith("/"):
+                    info = zf.getinfo(m)
+                    if info.file_size == 0:
+                        crit.append(
+                            f"Zero-byte empty deliverable inside .zip {path}::{m} (0 B)."
+                        )
+                        continue
+                    if ext in {".json", ".csv", ".xlsx"} and info.file_size <= 25 * 1024 * 1024:
+                        t_crit, t_warn = _audit_template_member_parity(
+                            tpl_dir, path, m, zf.read(m)
+                        )
+                        crit.extend(t_crit)
+                        warns.extend(t_warn)
+                    if ext in {".md", ".txt"} and info.file_size < 300:
+                        txt_m = zf.read(m).decode("utf-8", errors="replace")
+                        if _re.search(
+                            r"\b(?:initial\s+draft|placeholder|todo\b|tbd\b|wip\b|stub\b)",
+                            txt_m,
+                            _re.I,
+                        ):
+                            crit.append(
+                                f"Placeholder v1 draft stub inside .zip {path}::{m} ({info.file_size} B): "
+                                "replace 'Initial Draft'/placeholder stub with complete engineering calculations & citations."
+                            )
+                    elif ext == ".pdf" and info.file_size <= 50 * 1024 * 1024:
+                        with zf.open(m, "r") as pdf_fh:
+                            pdf_head = pdf_fh.read(1024)
+                        if b"%PDF-" not in pdf_head:
+                            crit.append(
+                                f"Corrupt PDF inside .zip {path}::{m}: missing %PDF- header."
+                            )
+                    elif ext == ".docx" and info.file_size <= 25 * 1024 * 1024:
+                        try:
+                            with _zipfile.ZipFile(_io.BytesIO(zf.read(m)), "r") as dzf:
+                                if "word/document.xml" not in dzf.namelist():
+                                    crit.append(
+                                        f"Invalid .docx inside .zip {path}::{m}: missing word/document.xml."
+                                    )
+                        except Exception as docx_exc:
+                            crit.append(
+                                f"Corrupt .docx inside .zip {path}::{m}: {docx_exc}"
+                            )
+                    elif ext == ".dxf" and info.file_size <= 25 * 1024 * 1024:
+                        _os.makedirs(recalc_dir, exist_ok=True)
+                        m_hash = _hashlib.md5(f"{path}:{m}".encode("utf-8")).hexdigest()[:8]
+                        tmp_dxf = _os.path.join(recalc_dir, f"zip_{m_hash}_{_posixpath.basename(m)}")
+                        with open(tmp_dxf, "wb") as out_dxf:
+                            out_dxf.write(zf.read(m))
+                        z_dcrit, z_dwarn, _, _ = _audit_dxf_file(
+                            tmp_dxf, recalc_dir, render_visuals=False, display_name=f"{path}::{m}"
+                        )
+                        crit.extend(z_dcrit)
+                        warns.extend(z_dwarn)
+                    elif ext == ".ifc" and info.file_size <= 32 * 1024 * 1024:
+                        _os.makedirs(recalc_dir, exist_ok=True)
+                        m_hash = _hashlib.md5(f"{path}:{m}".encode("utf-8")).hexdigest()[:8]
+                        tmp_ifc = _os.path.join(recalc_dir, f"zip_{m_hash}_{_posixpath.basename(m)}")
+                        with open(tmp_ifc, "wb") as out_ifc:
+                            out_ifc.write(zf.read(m))
+                        z_icrit, z_iwarn, _ = _audit_ifc_file(
+                            tmp_ifc, display_name=f"{path}::{m}"
+                        )
+                        crit.extend(z_icrit)
+                        warns.extend(z_iwarn)
 
                 if not m.endswith("/") and ext == ".py":
                     info = zf.getinfo(m)
@@ -1000,7 +1294,7 @@ def _audit_zip_archive(path: str, recalc_dir: str) -> tuple[list[str], list[str]
 
 
 def _discover_dual_filesystem_pairs(paths: list[str]) -> list[tuple[_Path, _Path]]:
-    """Find (<prefix>/filesystem, <prefix>/filesystem/filesystem) directory pairs."""
+    """Find (<prefix>/filesystem, <prefix>/filesystem/filesystem) and (<workdir>, <workdir>/filesystem) pairs."""
     pairs: dict[str, tuple[_Path, _Path]] = {}
     candidates: list[_Path] = []
 
@@ -1033,49 +1327,88 @@ def _discover_dual_filesystem_pairs(paths: list[str]) -> list[tuple[_Path, _Path
             if single_fs.is_dir() and double_fs.is_dir():
                 key = _norm_slash(str(single_fs.resolve()))
                 pairs[key] = (single_fs, double_fs)
+                continue
+
+            # Also support (<workdir>, <workdir>/filesystem) layout (e.g. /app/files + /app/files/filesystem)
+            # where direct output/ lives under <workdir>/output and/or <workdir>/filesystem/output.
+            if base.name == "filesystem" and base.parent.name != "filesystem":
+                w_single = base.parent
+                w_double = base
+            elif base.name != "filesystem":
+                w_single = base
+                w_double = base / "filesystem"
+            else:
+                continue
+
+            if (
+                w_single.is_dir()
+                and w_double.is_dir()
+                and not (w_double / "filesystem").is_dir()
+                and ((w_single / "output").is_dir() or (w_double / "output").is_dir())
+            ):
+                key = _norm_slash(str(w_single.resolve()))
+                pairs[key] = (w_single, w_double)
         except OSError:
             continue
 
     return list(pairs.values())
 
 
+def _collect_dual_output_tree(fs_root: _Path, *, skip_nested_fs: bool) -> dict[str, _Path]:
+    """Collect relative output deliverable paths under both `<fs>/output` and `<fs>/<proj>/output`."""
+    collected: dict[str, _Path] = {}
+    direct_out = fs_root / "output"
+    if direct_out.is_dir():
+        try:
+            for root, _, fnames in _os.walk(str(direct_out)):
+                for fn in fnames:
+                    if fn in {".keep", ".gitkeep"}:
+                        continue
+                    full_p = _Path(root) / fn
+                    rel = full_p.relative_to(fs_root).as_posix()
+                    collected[rel] = full_p
+        except OSError:
+            pass
+
+    try:
+        for proj_entry in fs_root.iterdir():
+            if not proj_entry.is_dir() or proj_entry.name == "output":
+                continue
+            if skip_nested_fs and proj_entry.name == "filesystem":
+                continue
+            out_dir = proj_entry / "output"
+            if out_dir.is_dir():
+                for root, _, fnames in _os.walk(str(out_dir)):
+                    for fn in fnames:
+                        if fn in {".keep", ".gitkeep"}:
+                            continue
+                        full_p = _Path(root) / fn
+                        rel = full_p.relative_to(fs_root).as_posix()
+                        collected[rel] = full_p
+    except OSError:
+        pass
+    return collected
+
+
 def _check_dual_paths(paths: list[str]) -> tuple[list[str], list[str]]:
-    """Detect missing or out-of-sync deliverables between /filesystem/ and /filesystem/filesystem/."""
+    """Detect missing or out-of-sync deliverables between primary workspace and nested `/filesystem/` mirror."""
     alerts: list[str] = []
     crit: list[str] = []
     pairs = _discover_dual_filesystem_pairs(paths)
 
     for single_fs, double_fs in pairs:
-        single_output_files: dict[str, _Path] = {}
-        double_output_files: dict[str, _Path] = {}
-
-        try:
-            for proj_entry in single_fs.iterdir():
-                if proj_entry.name == "filesystem" or not proj_entry.is_dir():
-                    continue
-                out_dir = proj_entry / "output"
-                if out_dir.is_dir():
-                    for root, _, fnames in _os.walk(str(out_dir)):
-                        for fn in fnames:
-                            full_p = _Path(root) / fn
-                            rel = full_p.relative_to(single_fs).as_posix()
-                            single_output_files[rel] = full_p
-        except OSError:
-            pass
-
-        try:
-            for proj_entry in double_fs.iterdir():
-                if not proj_entry.is_dir():
-                    continue
-                out_dir = proj_entry / "output"
-                if out_dir.is_dir():
-                    for root, _, fnames in _os.walk(str(out_dir)):
-                        for fn in fnames:
-                            full_p = _Path(root) / fn
-                            rel = full_p.relative_to(double_fs).as_posix()
-                            double_output_files[rel] = full_p
-        except OSError:
-            pass
+        single_output_files = _collect_dual_output_tree(single_fs, skip_nested_fs=True)
+        double_output_files = _collect_dual_output_tree(double_fs, skip_nested_fs=False)
+        single_label = (
+            "/filesystem/"
+            if single_fs.name == "filesystem"
+            else _norm_slash(str(single_fs)).rstrip("/") + "/"
+        )
+        double_label = (
+            "/filesystem/filesystem/"
+            if single_fs.name == "filesystem"
+            else _norm_slash(str(double_fs)).rstrip("/") + "/"
+        )
 
         all_rels = sorted(set(single_output_files.keys()) | set(double_output_files.keys()))
         for rel in all_rels:
@@ -1090,8 +1423,8 @@ def _check_dual_paths(paths: list[str]) -> tuple[list[str], list[str]]:
                 d_str = _norm_slash(str(expected_double))
                 cmd = f'mkdir -p "{d_parent}" && cp -f "{s_str}" "{d_str}"'
                 msg = (
-                    f"Dual-path mirror missing: {s_str} exists under /filesystem/ "
-                    f"but mirror {d_str} is missing under /filesystem/filesystem/. "
+                    f"Dual-path mirror missing: {s_str} exists under {single_label} "
+                    f"but mirror {d_str} is missing under {double_label}. "
                     f"Sync command: {cmd}"
                 )
                 alerts.append(msg)
@@ -1102,8 +1435,8 @@ def _check_dual_paths(paths: list[str]) -> tuple[list[str], list[str]]:
                 d_str = _norm_slash(str(d_path))
                 cmd = f'mkdir -p "{s_parent}" && cp -f "{d_str}" "{s_str}"'
                 msg = (
-                    f"Dual-path mirror missing: {d_str} exists under /filesystem/filesystem/ "
-                    f"but mirror {s_str} is missing under /filesystem/. "
+                    f"Dual-path mirror missing: {d_str} exists under {double_label} "
+                    f"but mirror {s_str} is missing under {single_label}. "
                     f"Sync command: {cmd}"
                 )
                 alerts.append(msg)
@@ -1285,6 +1618,14 @@ def _run_audit_engine(
     requirements_register_path: str | None = None,
     use_container_default_register: bool = False,
 ) -> dict[str, Any]:
+    if use_container_default_register:
+        for _venv_root in ("/app/.venv", "/app/tools/.venv", "/opt/venv", "/root/.venv"):
+            if _os.path.isdir(_venv_root):
+                for _sp in _Path(_venv_root).glob("lib/python*/site-packages"):
+                    _sp_s = str(_sp)
+                    if _sp_s not in _os.sys.path:
+                        _os.sys.path.append(_sp_s)
+
     critical_errors: list[str] = []
     warnings: list[str] = []
     files_meta: list[dict[str, Any]] = []

@@ -1,1 +1,0 @@
-Completed workspace deliverables prior to upstream model rate/capacity limit.

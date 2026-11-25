@@ -376,6 +376,8 @@ class VanguardAgent:
         self._deliverable_max_mtime_ns: int = 0
         self._deliverable_checkpoint_fired: bool = False
         self._hard_deliverable_lock_active: bool = False
+        self._hard_gate_ever_activated: bool = False
+        self._v1_premature_stop_blocked: bool = False
         self._locked_turns_without_deliverable: int = 0
         self._stale_deliverable_lock_active: bool = False
         self._stale_lock_turns: int = 0
@@ -526,30 +528,48 @@ class VanguardAgent:
             and str(r.get("category") or "").strip().lower() == "mcp_action"
         ]
 
-    async def _sync_dual_filesystem_after_mcp(self) -> None:
-        """Re-synchronizes `/filesystem/` <-> `/filesystem/filesystem/` if an MCP write occurred since last sync."""
+    async def _sync_dual_filesystem_after_mcp(self, *, force: bool = False) -> None:
+        """Re-synchronizes `/filesystem/` <-> `/filesystem/filesystem/` and `<workdir>` <-> `<workdir>/filesystem`."""
         latest_w = self.mcp_supervisor.last_write_seq
-        if latest_w <= self._last_fs_sync_mcp_seq:
+        if not force and latest_w <= self._last_fs_sync_mcp_seq:
             return
+        wdir_clean = (self.session.workdir or "/app/files").rstrip("/") or "/app/files"
         sync_code = (
-            "import os, shutil\n"
-            "p1, p2 = '/filesystem', '/filesystem/filesystem'\n"
-            "if os.path.isdir(p1) and os.path.isdir(p2) and os.path.realpath(p1) != os.path.realpath(p2):\n"
-            "  try:\n"
-            "    import sys; sys.path.insert(0, " + repr(self.scratch_root) + ")\n"
-            "    import eng_toolkit; eng_toolkit.sync_dual_filesystem_paths(p1, p2)\n"
-            "  except Exception:\n"
-            "    for root, dirs, files in os.walk(p1, followlinks=False):\n"
-            "      rel = os.path.relpath(root, p1)\n"
-            "      if rel == 'filesystem' or rel.startswith('filesystem' + os.sep):\n"
-            "        dirs[:] = []; continue\n"
-            "      dst_dir = os.path.join(p2, rel) if rel != '.' else p2\n"
-            "      if not os.path.isdir(dst_dir): continue\n"
-            "      for fn in files:\n"
-            "        sp = os.path.join(root, fn); dp = os.path.join(dst_dir, fn)\n"
-            "        if os.path.islink(sp): continue\n"
-            "        if not os.path.exists(dp) or os.stat(sp).st_mtime_ns > os.stat(dp).st_mtime_ns:\n"
-            "          shutil.copy2(sp, dp)\n"
+            "import os, shutil, sys\n"
+            "sys.path.insert(0, " + repr(self.scratch_root) + ")\n"
+            "try:\n"
+            "  import eng_toolkit\n"
+            "  if os.path.isdir(" + repr(wdir_clean + "/output") + "):\n"
+            "    eng_toolkit.sync_dual_filesystem_paths(" + repr(wdir_clean + "/output") + ")\n"
+            "except Exception:\n"
+            "  pass\n"
+            "pairs = [('/filesystem', '/filesystem/filesystem'), ("
+            + repr(wdir_clean)
+            + ", "
+            + repr(wdir_clean + "/filesystem")
+            + ")]\n"
+            "for p1, p2 in pairs:\n"
+            "  if not (os.path.isdir(p1) and os.path.isdir(p2)): continue\n"
+            "  if os.path.realpath(p1) == os.path.realpath(p2): continue\n"
+            "  for src_root, dst_root, skip_fs in ((p1, p2, True), (p2, p1, False)):\n"
+            "    out_roots = []\n"
+            "    if os.path.isdir(os.path.join(src_root, 'output')):\n"
+            "      out_roots.append('output')\n"
+            "    for ent in os.listdir(src_root):\n"
+            "      if ent == 'output' or (skip_fs and ent == 'filesystem'): continue\n"
+            "      if os.path.isdir(os.path.join(src_root, ent, 'output')):\n"
+            "        out_roots.append(os.path.join(ent, 'output'))\n"
+            "    for rel_out in out_roots:\n"
+            "      for root, _, files in os.walk(os.path.join(src_root, rel_out), followlinks=False):\n"
+            "        rel_dir = os.path.relpath(root, src_root)\n"
+            "        dst_dir = os.path.join(dst_root, rel_dir)\n"
+            "        for fn in files:\n"
+            "          if fn in ('.keep', '.gitkeep'): continue\n"
+            "          sp = os.path.join(root, fn); dp = os.path.join(dst_dir, fn)\n"
+            "          if os.path.islink(sp): continue\n"
+            "          if not os.path.exists(dp) or os.stat(sp).st_mtime_ns > os.stat(dp).st_mtime_ns:\n"
+            "            os.makedirs(dst_dir, exist_ok=True)\n"
+            "            shutil.copy2(sp, dp)\n"
         )
         try:
             await self.session.exec(
@@ -1193,6 +1213,7 @@ class VanguardAgent:
                 return messages
             if not (self.mcp_supervisor.has_tools and has_mcp_mut):
                 self._hard_deliverable_lock_active = True
+                self._hard_gate_ever_activated = True
                 self._deliverable_checkpoint_fired = True
                 await self.session.log(
                     f"agent_loop: HARD DELIVERABLE GATE activated at turn {turn_idx + 1} "
@@ -1204,7 +1225,10 @@ class VanguardAgent:
                     "and pure inspection `bash` commands are now LOCKED until you write and run "
                     "`/tmp/_vanguard/generate_deliverables.py` to produce a COMPLETE, NON-EMPTY v1 "
                     "deliverable package on disk. Build and save v1 NOW; full tools unlock automatically "
-                    "the instant v1 is verified on disk!"
+                    "the instant v1 is verified on disk! IMPORTANT: Do NOT stop or emit a plain-text status "
+                    "message after writing v1 — continue calling tools immediately to solve full Phase 3A/3B "
+                    "engineering calculations ($G=1, O'\\to 1$), overwrite `output/` with v2, and call "
+                    "`commit_final_summary` only when all calculations are complete."
                 )
                 return merge_adjacent_users(
                     [*messages, {"role": "user", "content": lock_msg}]
@@ -1366,6 +1390,9 @@ class VanguardAgent:
                                 )
                                 continue
                             if self.has_valid_deliverable or self.mcp_supervisor.has_tools:
+                                await self._sync_dual_filesystem_after_mcp(
+                                    force=bool(self.enable_baseline_snapshot)
+                                )
                                 self.session.draft_final_message = self._pending_committed_summary
                                 return self._pending_committed_summary
                         if not self.has_valid_deliverable and rem_turns > 0:
@@ -1414,7 +1441,9 @@ class VanguardAgent:
                     ):
                         em_text = self._pending_committed_summary
                     if em_text:
-                        await self._sync_dual_filesystem_after_mcp()
+                        await self._sync_dual_filesystem_after_mcp(
+                            force=bool(self.enable_baseline_snapshot)
+                        )
                         self.session.draft_final_message = em_text
                         return em_text
                     break
@@ -1422,7 +1451,9 @@ class VanguardAgent:
                 self._in_emergency_packaging = False
                 self._stale_deliverable_lock_active = False
 
-        await self._sync_dual_filesystem_after_mcp()
+        await self._sync_dual_filesystem_after_mcp(
+            force=bool(self.enable_baseline_snapshot)
+        )
         wrap_msgs = merge_adjacent_users(
             [*work_msgs, {"role": "user", "content": WRAP_UP_PROMPT}]
         )
@@ -1653,6 +1684,46 @@ class VanguardAgent:
                 )
                 continue
 
+            if (
+                self.enable_auto_audit
+                and not reply.calls
+                and not self._pending_committed_summary
+                and not self._v1_premature_stop_blocked
+                and (_turn + 1) < self.max_turns - 4
+                and (rem_now is None or rem_now > self.finish_margin_sec + 60.0)
+            ):
+                await self._refresh_deliverable_status()
+                v1_status_stop = bool(
+                    re.search(
+                        r"\b(?:deliverable\s+gate|passed\s+the\s+stage\s*1|v1\s+deliverable\s+package|initial\s+v1\s+draft)\b",
+                        candidate_summary,
+                        re.I,
+                    )
+                )
+                just_cleared_hard_gate = (
+                    self._hard_gate_ever_activated
+                    and self._deliverable_revision <= 1
+                    and (self._current_turn - (self._first_deliverable_turn or 1)) <= 1
+                )
+                if v1_status_stop or just_cleared_hard_gate:
+                    self._v1_premature_stop_blocked = True
+                    self._needs_high_effort_next = True
+                    await self.session.log(
+                        f"agent_loop: blocked premature v1-gate status stop at turn {self._current_turn}; continuing Phase 3 solve"
+                    )
+                    v1_cont_msg = (
+                        "[V1 DELIVERABLE GATE CLEARED — DO NOT STOP AT INITIAL V1 DRAFT! "
+                        "Full exploratory and solver tools are now UNLOCKED. Do NOT finish on an initial v1 draft: "
+                        "immediately call `bash` to execute complete Phase 3A/3B engineering physics, hard-constraint "
+                        "verification ($G = 1$), and discrete/FEA optimization ($O' \\to 1$) in `/tmp/_vanguard/`, "
+                        "overwrite `output/` with complete verified v2 deliverables (no 'Initial Draft' or stub files), "
+                        "run `run_deliverable_audit`, and call `commit_final_summary` when finished.]"
+                    )
+                    messages = merge_adjacent_users(
+                        [*messages, {"role": "user", "content": v1_cont_msg}]
+                    )
+                    continue
+
             time_ok_for_verify = (
                 rem_now is None or rem_now > self.finish_margin_sec + 15.0
             )
@@ -1773,6 +1844,9 @@ class VanguardAgent:
                     )
 
             # Both gates passed (or safely skipped under budget with zero critical audit errors)
+            await self._sync_dual_filesystem_after_mcp(
+                force=bool(self.enable_baseline_snapshot)
+            )
             final_answer = (
                 candidate_summary
                 or str(self.session.effective_final_message).strip()
