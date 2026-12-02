@@ -433,6 +433,8 @@ def _build_challenger_initial_prompt(
     audit_report: AuditReport | None,
     workdir: str,
     mcp_directory_summary: str = "",
+    *,
+    blind_mode: bool = False,
 ) -> str:
     sections: list[str] = [
         "<audit_context>\n"
@@ -464,19 +466,30 @@ def _build_challenger_initial_prompt(
         "</original_task_instruction>"
     )
 
-    sections.append(
-        "<primary_agent_candidate_summary>\n"
-        f"{(candidate_summary or '').strip() or '(empty candidate summary)'}\n"
-        "</primary_agent_candidate_summary>"
-    )
+    if blind_mode:
+        sections.append(
+            "<primary_agent_candidate_summary>\n"
+            "[WITHHELD IN STEP 1 BLIND RECOMPUTATION MODE — To prevent anchoring bias, "
+            "the primary solver's prose summary is withheld until you run your first "
+            "independent verification tool call (`bash_readonly_check` on primary input "
+            "files + `output/` deliverables, or read-only `mcp_call`). Execute Step 1 "
+            "independent recomputation NOW; the candidate summary will be revealed in Step 2!]\n"
+            "</primary_agent_candidate_summary>"
+        )
+    else:
+        sections.append(
+            "<primary_agent_candidate_summary>\n"
+            f"{(candidate_summary or '').strip() or '(empty candidate summary)'}\n"
+            "</primary_agent_candidate_summary>"
+        )
 
     sections.append(
         "Execute the 6-Pillar Interrogation Protocol now using your verification tools "
         "(read `/tmp/_vanguard/requirements_register.json`, perform targeted independent "
-        "Python recomputation of core engineering quantities & unit conversions, verify "
-        "governing clauses vs superseded revisions, check World MCP read-back if applicable, "
-        "inspect `/tmp/_vanguard/renders/*.png` if present, and confirm single unambiguous "
-        "conclusion), then conclude with `VERDICT: PASS` or `VERDICT: FIX_REQUIRED`."
+        "Python recomputation of core engineering quantities & unit conversions via "
+        "`bash_readonly_check`, verify governing clauses vs superseded revisions, check "
+        "World MCP read-back if applicable, inspect `/tmp/_vanguard/renders/*.png` if present, "
+        "and confirm single unambiguous conclusion), then conclude with `VERDICT: PASS` or `VERDICT: FIX_REQUIRED`."
     )
     return "\n\n".join(sections)
 
@@ -498,7 +511,7 @@ DEFAULT_CHALLENGER_MAX_TURNS: int = 4
 
 
 class VeriHarnessChallenger:
-    """Fresh-Context Consensus Challenger & Targeted Recompute Verifier."""
+    """Fresh-Context Consensus Challenger & 2-Step Blind Micro-Resolver."""
 
     def __init__(
         self,
@@ -508,12 +521,18 @@ class VeriHarnessChallenger:
         min_time_left_sec: float = 420.0,
         max_turns: int = DEFAULT_CHALLENGER_MAX_TURNS,
         include_mcp_tools: bool = True,
+        blind_first_step: bool = False,
+        require_tool_verification: bool = False,
+        strict_require_bash_check: bool = False,
     ) -> None:
         self.complete_fn = complete_fn
         self.tool_runner_fn = tool_runner_fn
         self.min_time_left_sec = float(min_time_left_sec)
         self.max_turns = max(1, int(max_turns))
         self.include_mcp_tools = bool(include_mcp_tools)
+        self.blind_first_step = bool(blind_first_step)
+        self.require_tool_verification = bool(require_tool_verification)
+        self.strict_require_bash_check = bool(strict_require_bash_check)
 
     def get_tools(self, has_mcp: bool | None = None) -> list[dict[str, Any]]:
         use_mcp = self.include_mcp_tools if has_mcp is None else bool(has_mcp)
@@ -667,6 +686,16 @@ class VeriHarnessChallenger:
                 summary="Challenger skipped: no complete_fn provided.",
             )
 
+        use_blind = bool(self.blind_first_step and active_runner is not None)
+        use_req_tool = bool(
+            (self.require_tool_verification or self.strict_require_bash_check)
+            and active_runner is not None
+        )
+        candidate_revealed = not use_blind
+        independent_checks_run = 0
+        bash_checks_run = 0
+        premature_pass_rejected_once = False
+
         # Completely fresh isolated conversation history (never inherits worker history!)
         fresh_messages: list[dict[str, Any]] = [
             {"role": "system", "content": CHALLENGER_SYSTEM_PROMPT},
@@ -678,6 +707,7 @@ class VeriHarnessChallenger:
                     audit_report=report,
                     workdir=workdir,
                     mcp_directory_summary=mcp_directory_summary,
+                    blind_mode=use_blind,
                 ),
             },
         ]
@@ -686,7 +716,7 @@ class VeriHarnessChallenger:
         synthesis_retried = False
         force_synthesis_now = False
 
-        for turn in range(self.max_turns + 2):
+        for turn in range(self.max_turns + 3):
             if effective_deadline is not None and time.monotonic() >= effective_deadline:
                 return ChallengerVerdict(
                     passed=False,
@@ -695,12 +725,21 @@ class VeriHarnessChallenger:
                     summary="Challenger deadline reached during verification; refusing to treat timeout as PASS.",
                 )
 
-            is_final_synthesis_turn = force_synthesis_now or (turn >= self.max_turns)
+            is_final_synthesis_turn = force_synthesis_now or (turn >= self.max_turns + (1 if premature_pass_rejected_once else 0))
             if is_final_synthesis_turn:
+                reveal_extra = ""
+                if not candidate_revealed:
+                    candidate_revealed = True
+                    reveal_extra = (
+                        "\n\n<step2_revealed_primary_candidate_summary>\n"
+                        f"{(candidate_summary or '').strip() or '(empty candidate summary)'}\n"
+                        "</step2_revealed_primary_candidate_summary>\n\n"
+                    )
                 fresh_messages.append(
                     {
                         "role": "user",
                         "content": (
+                            f"{reveal_extra}"
                             "Keep internal reasoning brief and emit your final structured verdict "
                             "block NOW based strictly on the evidence and recomputations gathered above: "
                             "`VERDICT: PASS` or `VERDICT: FIX_REQUIRED` (with `SUMMARY:` and `ISSUE:` lines)."
@@ -757,6 +796,11 @@ class VeriHarnessChallenger:
                 for tc in tool_calls:
                     tool_name = tc["function"]["name"]
                     tool_args = tc.get("_parsed_args", {})
+                    if tool_name == "bash_readonly_check":
+                        bash_checks_run += 1
+                        independent_checks_run += 1
+                    elif tool_name in ("mcp_call", "read_file"):
+                        independent_checks_run += 1
                     tool_out = await self._execute_verification_tool(
                         active_runner, tool_name, tool_args
                     )
@@ -767,9 +811,64 @@ class VeriHarnessChallenger:
                             "content": tool_out,
                         }
                     )
+                if not candidate_revealed and independent_checks_run > 0:
+                    candidate_revealed = True
+                    fresh_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "[STEP 2 — DISAGREEMENT RESOLUTION: Compare your Step 1 blind "
+                                "recomputation results above against the primary solver's candidate "
+                                "summary below. Flag `VERDICT: FIX_REQUIRED` on any hard-constraint "
+                                "violation ($G=0$), uncached/corrupt deliverable, missed optimization, "
+                                "superseded input, or numerical contradiction!]\n\n"
+                                "<primary_agent_candidate_summary>\n"
+                                f"{(candidate_summary or '').strip() or '(empty candidate summary)'}\n"
+                                "</primary_agent_candidate_summary>"
+                            ),
+                        }
+                    )
                 continue
 
             parsed_verdict = parse_challenger_verdict(visible_text, report)
+
+            # Mechanical Gate: block Turn-0 rubber-stamp `PASS` when 0 verification tools ran!
+            need_check_failed = (
+                (bash_checks_run == 0)
+                if self.strict_require_bash_check
+                else (independent_checks_run == 0)
+            )
+            if parsed_verdict.passed and use_req_tool and need_check_failed:
+                if not premature_pass_rejected_once and not is_final_synthesis_turn:
+                    premature_pass_rejected_once = True
+                    candidate_revealed = True
+                    fresh_messages.append(assistant_msg)
+                    fresh_messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "MECHANICAL GATE REJECTED PREMATURE `VERDICT: PASS`: You emitted `PASS` "
+                                "with ZERO independent verification tool executions (`bash_readonly_check == 0`). "
+                                "You MUST call `bash_readonly_check` (or read-only `mcp_call`) to independently "
+                                "verify primary input files and `output/` deliverables before emitting a verdict!\n\n"
+                                "<primary_agent_candidate_summary>\n"
+                                f"{(candidate_summary or '').strip() or '(empty candidate summary)'}\n"
+                                "</primary_agent_candidate_summary>"
+                            ),
+                        }
+                    )
+                    continue
+                if self.strict_require_bash_check:
+                    return ChallengerVerdict(
+                        passed=False,
+                        skipped=True,
+                        issues=audit_crit,
+                        summary=(
+                            "Challenger emitted PASS without executing mandatory bash_readonly_check; "
+                            "refusing to certify unverified PASS."
+                        ),
+                    )
+
             thinking_exhausted = bool(getattr(raw_resp, "thinking_exhausted", False))
             if (
                 parsed_verdict.skipped

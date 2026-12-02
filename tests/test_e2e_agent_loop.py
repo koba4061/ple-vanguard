@@ -169,7 +169,13 @@ class _LocalEvaluatorHarness:
 
     def _map_container_path(self, posix_path: str) -> pathlib.Path:
         p = pathlib.Path(posix_path)
-        if p.is_absolute() and p.drive:
+        root_posix = self.root_dir.as_posix().rstrip("/")
+        raw_posix = posix_path.replace("\\", "/")
+        if p.is_absolute() and (
+            p.drive
+            or raw_posix == root_posix
+            or raw_posix.startswith(root_posix + "/")
+        ):
             return p
         rel = posix_path.lstrip("/").replace("/", os.sep)
         return self.root_dir / rel

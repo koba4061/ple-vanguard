@@ -281,7 +281,7 @@ def _make_mcp_http_handler(
 
 
 def test_v1_1_version_submission_yaml_and_static_prompt_invariants() -> None:
-    assert vanguard.__version__ == "1.3.0"
+    assert vanguard.__version__ == "2.0.0"
     assert vanguard.estimate_call_cost_usd is estimate_call_cost_usd
 
     sub = yaml.safe_load((REPO_ROOT / "submission.yaml").read_text(encoding="utf-8"))
@@ -292,15 +292,15 @@ def test_v1_1_version_submission_yaml_and_static_prompt_invariants() -> None:
         "google-cloud/gemini-4-carbon",
     }
     assert sub["env"] == {
-        "MAX_OUTPUT_TOKENS": "65536",
-        "COMPACT_AT_TOKENS": "68000",
+        "MAX_OUTPUT_TOKENS": "auto",
+        "COMPACT_AT_TOKENS": "165000",
         "VERIFY_MAX_ROUNDS": "2",
-        "MAX_AGENT_TURNS": "80",
+        "MAX_AGENT_TURNS": "110",
         "WRAP_UP_TOOL_TURNS": "10",
-        "MAX_TASK_COST_USD": "10.00",
+        "MAX_TASK_COST_USD": "12.00",
         "ARGON_PRICING_TIER": "standard",
         "FINISH_MARGIN_SEC": "240",
-        "ADAPTIVE_EFFORT": "1",
+        "ADAPTIVE_EFFORT": "0",
     }
 
     # Verify token-0 static prompt byte invariance and new v1.1 universal PE rules
@@ -774,5 +774,12 @@ def test_gemma_profile_preseeds_65k_context_window_and_proactive_compaction() ->
     agent_carbon = VanguardAgent(sess_carbon, model_client=mc_carbon)
     assert mc_carbon.output_ceiling == 65536
     assert mc_carbon.context_window is None
-    assert agent_carbon._select_turn_effort(1) == "high"
-    assert agent_carbon._select_turn_effort(3) == "medium"
+    assert agent_carbon.adaptive_effort is False
+    assert agent_carbon._select_turn_effort(1) is None
+    assert agent_carbon._select_turn_effort(3) is None
+    assert mc_carbon.effort == "high"
+    agent_carbon_adaptive = VanguardAgent(
+        sess_carbon, model_client=mc_carbon, adaptive_effort=True
+    )
+    assert agent_carbon_adaptive._select_turn_effort(1) == "high"
+    assert agent_carbon_adaptive._select_turn_effort(3) == "medium"

@@ -1,1 +1,0 @@
-(stopped: task cancelled before completion)

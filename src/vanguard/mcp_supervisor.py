@@ -24,15 +24,22 @@ from dataclasses import dataclass, field
 import itertools
 import json
 import math
+import os
 import re
 import time
 from typing import Any
 
+from .mcp_router import (
+    DEFAULT_STATIC_ROUTER_MAX_DIRECT_TOOLS,
+    DEFAULT_STATIC_ROUTER_MAX_SCHEMA_CHARS,
+    MCPStateSnapshotDiffer,
+    execute_mcp_batch_calls,
+)
 from .model_client import coerce_tool_args, sanitize_tool_schemas
 from .protocol_bridge import Session, TaskError, positive_int, sanitize_utf8
 
-DIRECT_MAX_TOOLS = 64
-DIRECT_MAX_SCHEMA_CHARS = 32_000
+DIRECT_MAX_TOOLS = DEFAULT_STATIC_ROUTER_MAX_DIRECT_TOOLS
+DIRECT_MAX_SCHEMA_CHARS = DEFAULT_STATIC_ROUTER_MAX_SCHEMA_CHARS
 SEARCH_MAX_CHARS = 25_000
 CALL_MAX_TEXT_CHARS = 35_000
 MAX_INLINE_IMAGE_B64 = 7_000_000
@@ -879,6 +886,7 @@ class MCPSupervisor:
         self.mutation_log: list[dict[str, Any]] = []
         self._direct_openai_tools: list[dict[str, Any]] = []
         self._call_seq: int = 0
+        self.state_differ = MCPStateSnapshotDiffer()
 
     @property
     def has_tools(self) -> bool:
@@ -907,6 +915,7 @@ class MCPSupervisor:
         self._unprefixed_index.clear()
         self._direct_openai_tools = []
         self.catalog_mode = False
+        self.state_differ = MCPStateSnapshotDiffer()
 
         max_attempts = max(1, int(retries))
         valid_specs = [
@@ -1034,9 +1043,18 @@ class MCPSupervisor:
                 for qname, rec in sorted(self.tools.items())
             ]
         )
+        force_static = os.environ.get("MCP_FORCE_STATIC_ROUTER", "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        max_direct_tools = int(
+            os.environ.get("MCP_DIRECT_MAX_TOOLS", str(DIRECT_MAX_TOOLS))
+        )
         direct_chars = len(json.dumps(candidate_direct, ensure_ascii=False))
         if (
-            len(candidate_direct) <= DIRECT_MAX_TOOLS
+            not force_static
+            and len(candidate_direct) <= max_direct_tools
             and direct_chars <= DIRECT_MAX_SCHEMA_CHARS
         ):
             self.catalog_mode = False
@@ -1086,18 +1104,25 @@ class MCPSupervisor:
                     "name": "mcp_call",
                     "description": (
                         "Invoke a task MCP tool by '<server>__<tool>' (or "
-                        "unambiguous '<tool>') with a JSON object of arguments."
+                        "unambiguous '<tool>') with a JSON object of arguments, OR "
+                        "batch multiple MCP calls in one turn via `tool='__batch__'` "
+                        "and `arguments={'calls': [{'tool': '...', 'arguments': {...}}, ...]}`."
                     ),
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "tool": {
                                 "type": "string",
-                                "description": "Tool identifier (<server>__<tool> or unambiguous <tool>).",
+                                "description": (
+                                    "Tool identifier (<server>__<tool>, unambiguous <tool>, "
+                                    "or '__batch__' for multi-call batch execution)."
+                                ),
                             },
                             "arguments": {
                                 "type": "object",
-                                "description": "JSON object of tool input arguments.",
+                                "description": (
+                                    "JSON object of tool input arguments (or `{'calls': [...]}` when `tool='__batch__'`)."
+                                ),
                             },
                         },
                         "required": ["tool", "arguments"],
@@ -1455,7 +1480,14 @@ class MCPSupervisor:
     async def mcp_call(
         self, tool: str, arguments: Any = None
     ) -> str | list[dict[str, Any]]:
-        """Calls an MCP tool with schema scalar coercion, compact error hints, and namespace telemetry."""
+        """Calls an MCP tool (or `__batch__`) with schema scalar coercion and namespace telemetry."""
+        clean_t = (tool or "").strip()
+        if clean_t in ("__batch__", "batch"):
+            parsed_b = coerce_tool_args(arguments) if isinstance(arguments, str) else arguments
+            batch_list = parsed_b.get("calls") if isinstance(parsed_b, dict) else parsed_b
+            return await execute_mcp_batch_calls(
+                self, batch_list if isinstance(batch_list, list) else []
+            )
         rec, err = self._resolve_tool(tool)
         if err or rec is None:
             return err or f"error: unknown MCP tool {tool!r}"
@@ -1559,9 +1591,19 @@ class MCPSupervisor:
                     ns_state.last_read_seq = seq
                     if _is_non_empty_list_payload(result, text_parts):
                         ns_state.non_empty_lists += 1
+                    self.state_differ.record_read(
+                        rec.namespace,
+                        "\n".join(text_parts),
+                        has_prior_writes=(ns_state.write_calls_ok > 0),
+                    )
                 elif rec.op_kind == "detail":
                     ns_state.detail_reads_ok += 1
                     ns_state.last_read_seq = seq
+                    self.state_differ.record_read(
+                        rec.namespace,
+                        "\n".join(text_parts),
+                        has_prior_writes=(ns_state.write_calls_ok > 0),
+                    )
 
         body = "\n".join(text_parts) if text_parts else "(no text content)"
         if len(body) > CALL_MAX_TEXT_CHARS:

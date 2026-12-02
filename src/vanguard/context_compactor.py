@@ -21,6 +21,7 @@ Fixes every context-management flaw identified in upstream reference harnesses:
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -32,7 +33,10 @@ import openai
 
 from .model_client import OutOfTimeError, strip_think_tags
 
-DEFAULT_COMPACT_AT_TOKENS = 95_000
+DEFAULT_COMPACT_AT_TOKENS = 165_000
+IMAGE_TOKENS_ESTIMATE = 1_600
+DEFAULT_KEEP_RECENT_IMAGES = 2
+DEFAULT_IMAGE_EVICT_TRIGGER = 14
 MIN_LLM_COMPACT_SEC = 8.0
 UNREAD_MIN_KEEP_CHARS = 800
 
@@ -100,15 +104,10 @@ def estimate_tokens(
                 btype = block.get("type")
                 if btype == "text":
                     total += len(str(block.get("text") or "")) // 4
-                elif btype == "image_url":
-                    url = str((block.get("image_url") or {}).get("url") or "")
-                    # Data URL base64 length does not map 1:4 to vision tokens;
-                    # typical vision tile budget is ~1,400 - 3,600 tokens.
-                    b64_len = len(url)
-                    total += max(1400, min(3800, b64_len // 700))
-                elif btype == "image":
-                    raw_d = str(block.get("data") or "")
-                    total += max(1400, min(3800, len(raw_d) // 700))
+                elif btype in ("image_url", "image"):
+                    # Fixed vision tile token budget (independent of base64 byte length)
+                    # prevents premature compaction and preserves KV prefix cache stability.
+                    total += IMAGE_TOKENS_ESTIMATE
                 else:
                     total += len(json.dumps(block, ensure_ascii=False)) // 4
 
@@ -351,6 +350,63 @@ def format_facts_ledger(facts: dict[str, Any]) -> str:
     return "\n".join(sections)
 
 
+def evict_old_images(
+    messages: list[dict[str, Any]],
+    *,
+    keep_recent_images: int = DEFAULT_KEEP_RECENT_IMAGES,
+    evict_trigger_images: int | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """Hysteresis rolling image eviction preserving KV prefix cache stability.
+
+    When `evict_trigger_images` is set (e.g. `8`), eviction does NOT fire until
+    total image count reaches `>= evict_trigger_images`, preventing per-turn
+    prefix cache invalidations during multi-tile drawing sweeps; once triggered,
+    it evicts oldest images down to `keep_recent_images` in one batch.
+    When `evict_trigger_images` is None, evicts whenever total `> keep_recent_images`.
+    """
+    keep_cap = max(0, int(keep_recent_images))
+    positions: list[tuple[int, int]] = []
+    for m_idx, msg in enumerate(messages or []):
+        if not isinstance(msg, dict):
+            continue
+        content = msg.get("content")
+        if isinstance(content, list):
+            for b_idx, block in enumerate(content):
+                if isinstance(block, dict) and block.get("type") in ("image_url", "image"):
+                    positions.append((m_idx, b_idx))
+
+    if evict_trigger_images is not None:
+        trigger = max(keep_cap + 1, int(evict_trigger_images))
+        if len(positions) < trigger:
+            return messages, 0
+
+    excess = len(positions) - keep_cap
+    if excess <= 0:
+        return messages, 0
+
+    to_evict = set(positions[:excess])
+    out = [copy.deepcopy(m) for m in messages]
+    evicted = 0
+    for m_idx, b_idx in sorted(to_evict):
+        content = out[m_idx].get("content")
+        if not isinstance(content, list) or b_idx >= len(content):
+            continue
+        label_hint = ""
+        if b_idx > 0 and isinstance(content[b_idx - 1], dict) and content[b_idx - 1].get("type") == "text":
+            prev_txt = str(content[b_idx - 1].get("text") or "").strip().splitlines()
+            if prev_txt:
+                label_hint = f" ({prev_txt[0][:120]})"
+        content[b_idx] = {
+            "type": "text",
+            "text": (
+                f"[Earlier image evicted to preserve context window{label_hint}; "
+                "re-read from disk via read_file if visual re-inspection is needed.]"
+            ),
+        }
+        evicted += 1
+    return out, evicted
+
+
 def shrink_unread_tool_outputs(
     messages: list[dict[str, Any]],
     *,
@@ -531,10 +587,8 @@ class ContextCompactor:
         if not window:
             return self.compact_at_tokens
         room = min(ceiling, window // 2)
-        return max(
-            window // 4,
-            min(self.compact_at_tokens, window - room - 1024),
-        )
+        window_safe_cap = max(window // 4, window - room - 1024)
+        return min(self.compact_at_tokens, window_safe_cap)
 
     def should_compact(
         self,
@@ -605,6 +659,7 @@ class ContextCompactor:
             "content": "\n\n".join(p for p in note_parts if p),
         }
         rebuilt = [*prefix_msgs, note_msg, *tail_msgs]
+        rebuilt, _ = evict_old_images(rebuilt, keep_recent_images=DEFAULT_KEEP_RECENT_IMAGES)
         return merge_adjacent_users(rebuilt)
 
     async def compact(

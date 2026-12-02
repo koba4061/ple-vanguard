@@ -31,11 +31,20 @@ import openai
 from .challenger import VeriHarnessChallenger
 from .container_audit import AuditReport, run_container_audit
 from .context_compactor import (
+    DEFAULT_IMAGE_EVICT_TRIGGER,
+    DEFAULT_KEEP_RECENT_IMAGES,
     ContextCompactor,
     DoomLoopDetector,
+    evict_old_images,
     merge_adjacent_users,
 )
+from .drawing_tiler import DRAWING_TILER_SOURCE
+from .eng_standards_50 import ENG_STANDARDS_50_SOURCE
 from .eng_toolkit import ENG_TOOLKIT_SOURCE
+from .mcp_router import (
+    compute_tools_schema_digest,
+    synchronize_final_message_with_deliverables,
+)
 from .mcp_supervisor import MCPSupervisor
 from .model_client import (
     ContextOverflowError,
@@ -43,6 +52,7 @@ from .model_client import (
     OutOfTimeError,
     strip_think_tags,
 )
+from .ooxml_verifier import OOXML_VERIFIER_SOURCE, patch_session_deliverables_ooxml
 from .prompts import (
     COMMIT_FINAL_SUMMARY_DESCRIPTION,
     DELIVERABLE_CHECKPOINT_NUDGE,
@@ -60,6 +70,8 @@ from .protocol_bridge import (
     Session,
     TaskError,
     WorkspaceTools,
+    check_fair_play_access,
+    extract_project_anchor_candidates,
     positive_int,
     safe_edit_file,
     time_share,
@@ -68,14 +80,51 @@ from .protocol_bridge import (
 DEFAULT_FINISH_MARGIN_SEC = 240.0
 DEFAULT_VERIFY_MAX_ROUNDS = 2
 DEFAULT_CHALLENGER_MIN_SEC = 420.0
-DEFAULT_MAX_TURNS = 80
+DEFAULT_MAX_TURNS = 110
 DEFAULT_WRAP_UP_TOOL_TURNS = 10
 DEFAULT_MAX_TASK_COST_USD = 1.50
 SHORT_TASK_AUDIT_THRESHOLD_SEC = 120.0
+POST_WRAPUP_VERIFY_MIN_SEC = 300.0
+MAX_VERIFIED_SNAPSHOT_BYTES = 20 * 1024 * 1024
 MAX_VISUAL_RENDER_READS = 3
+MAX_INPUT_TILE_READS = 20
 STALE_DELIVERABLE_SYNC_TURNS = 18
+MAX_ENV_SNAPSHOT_FILES = 240
+_ENV_META_BEGIN = "===VANGUARD_ENV_META_BEGIN==="
+_ENV_META_END = "===VANGUARD_ENV_META_END==="
+_ENV_PROBE_PY_MODULES: tuple[str, ...] = (
+    "numpy",
+    "scipy",
+    "openpyxl",
+    "docx",
+    "pymupdf",
+    "pdfplumber",
+    "ezdxf",
+    "ifcopenshell",
+    "shapely",
+    "pandas",
+    "matplotlib",
+    "PIL",
+    "fdsreader",
+)
+_ENV_PROBE_CLI_BINS: tuple[str, ...] = (
+    "soffice",
+    "libreoffice",
+    "pdftoppm",
+    "gmsh",
+    "ccx",
+    "ngspice",
+    "sqlite3",
+    "gs",
+)
 
 _FORBIDDEN_APPS_DATA_RE = re.compile(r"/app/tools/\.apps_data\b")
+_GENERATOR_SCRIPT_NAME_RE = re.compile(
+    r"(?:(?:generate|build|make|create|package|export|write|render|produce)[_-].*deliverable.*\.py$"
+    r"|build_and_verify.*\.py$"
+    r"|generate_deliverables\.py$)",
+    re.IGNORECASE,
+)
 _DELIVERABLE_WRITE_SIGNAL_RE = re.compile(
     r"(?:output|submission|deliverables|zipfile|\.save\s*\(|shutil\.(?:copy|move)|"
     r"os\.replace|generate_|build_|package_|write_deliverable|solution\.py|model\.ifc|"
@@ -362,9 +411,34 @@ class VanguardAgent:
             min_time_left_sec=self.challenger_min_time_sec,
             max_turns=6,
             include_mcp_tools=True,
+            blind_first_step=True,
+            require_tool_verification=True,
+            strict_require_bash_check=(
+                os.environ.get("STRICT_BLIND_CHALLENGER", "0").strip().lower()
+                in ("1", "true", "yes")
+            ),
         )
 
         self.baseline_snapshot: list[str] | None = None
+        self.env_snapshot_text: str = ""
+        self.project_anchor: str | None = None
+        self._env_meta: dict[str, Any] = {}
+        self.keep_recent_images: int = max(
+            0,
+            int(
+                os.environ.get(
+                    "KEEP_RECENT_IMAGES", str(DEFAULT_KEEP_RECENT_IMAGES)
+                )
+            ),
+        )
+        self.image_evict_trigger: int = max(
+            self.keep_recent_images + 1,
+            int(
+                os.environ.get(
+                    "IMAGE_EVICT_TRIGGER", str(DEFAULT_IMAGE_EVICT_TRIGGER)
+                )
+            ),
+        )
         self.mutated_workspace: bool = False
         self.has_valid_deliverable: bool = False
         self.verified_deliverable_paths: list[str] = []
@@ -382,6 +456,10 @@ class VanguardAgent:
         self._stale_deliverable_lock_active: bool = False
         self._stale_lock_turns: int = 0
         self._visual_render_reads: int = 0
+        self._input_tile_reads: int = 0
+        self._read_image_paths: set[str] = set()
+        self._last_written_generator_script: str | None = None
+        self._last_written_generator_executed: bool = True
         self._in_emergency_packaging: bool = False
         self._mcp_prefixes_touched: set[str] = set()
         self._mcp_breadth_nudged: bool = False
@@ -398,12 +476,16 @@ class VanguardAgent:
         self.adaptive_effort: bool = (
             bool(adaptive_effort)
             if adaptive_effort is not None
-            else os.environ.get("ADAPTIVE_EFFORT", "1").strip()
-            not in ("0", "false", "False")
+            else os.environ.get("ADAPTIVE_EFFORT", "0").strip().lower()
+            in ("1", "true", "yes")
         )
         self._needs_high_effort_next: bool = False
         self.last_audit_report: AuditReport | None = None
         self._pending_committed_summary: str = ""
+        self.verified_snapshot: dict[str, bytes] = {}
+        self.verified_snapshot_revision: int = 0
+        self._initial_tools_digest: str | None = None
+        self._post_wrapup_verified: bool = False
 
     @property
     def has_mcp_tools(self) -> bool:
@@ -430,19 +512,31 @@ class VanguardAgent:
             return self.model_client.profile.default_effort or "high"
         return "medium"
 
-    def _is_scratch_render_image(self, raw_path: str) -> bool:
-        """Returns True ONLY for self-rendered preview images inside `/tmp` or `scratch_root`."""
-        norm = raw_path.replace("\\", "/").strip()
-        low = norm.lower()
-        if not low.endswith((".png", ".jpg", ".jpeg", ".webp")):
+    def _is_image_path(self, raw_path: str) -> bool:
+        """Returns True if `raw_path` has a raster image extension."""
+        low = raw_path.replace("\\", "/").strip().lower()
+        return low.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
+
+    def _is_input_tile_image(self, raw_path: str) -> bool:
+        """Returns True for cropped input drawing tiles in `input_tiles/` or `shx_crops/`."""
+        if not self._is_image_path(raw_path):
             return False
-        sroot = self.scratch_root.replace("\\", "/").rstrip("/")
-        return (
-            (bool(sroot) and norm.startswith(sroot + "/"))
-            or norm.startswith("/tmp/")
-            or "/renders/" in low
-            or "/_vanguard/" in low
-        )
+        low = raw_path.replace("\\", "/").strip().lower()
+        return "/input_tiles/" in low or "/shx_crops/" in low
+
+    def _is_scratch_render_image(self, raw_path: str) -> bool:
+        """Returns True for self-rendered deliverable preview images in `/renders/`, `/renders_output/`,
+        or other non-tile images under `self.scratch_root`.
+        """
+        if not self._is_image_path(raw_path):
+            return False
+        low = raw_path.replace("\\", "/").strip().lower()
+        if "/renders/" in low or "/renders_output/" in low:
+            return True
+        if "/input_tiles/" in low or "/shx_crops/" in low:
+            return False
+        scratch_low = self.scratch_root.replace("\\", "/").rstrip("/").lower()
+        return bool(scratch_low) and low.startswith(scratch_low + "/")
 
     def build_tools(self) -> list[dict[str, Any]]:
         """Builds deterministically sorted function tool schemas for cache stability."""
@@ -455,25 +549,53 @@ class VanguardAgent:
         return combined
 
     def _build_baseline_snapshot_script(self) -> str:
-        """Builds pure multi-line Python script for baseline workspace snapshotting."""
+        """Builds pure multi-line Python script for zero-token Pre-Turn-1 recon + baseline snapshot."""
         work_str = self.session.workdir or "/"
+        work_norm = work_str.replace("\\", "/").rstrip("/") or "/"
+        anchor_cands = [
+            c
+            for c in extract_project_anchor_candidates(
+                self.session.instruction, work_str
+            )
+            if (c.replace("\\", "/").rstrip("/") or "/") != work_norm
+        ]
         return (
-            "import os, pathlib\n"
+            "import importlib.util, json, os, pathlib, shutil\n"
             f"sroot = {self.scratch_root!r}\n"
-            "for sub in ('logs', 'renders', 'recalc', 'extracted'):\n"
+            "for sub in ('logs', 'renders', 'recalc', 'extracted', 'input_tiles', 'shx_crops', 'quarantine'):\n"
             "  pathlib.Path(sroot + '/' + sub).mkdir(parents=True, exist_ok=True)\n"
             "roots = []\n"
             f"for cand in ({work_str!r}, '/filesystem', '/app/files', '/app/output'):\n"
             "  if cand and cand not in roots:\n"
             "    roots.append(cand)\n"
+            f"anchor_cands = {anchor_cands!r}\n"
+            "for ac in anchor_cands:\n"
+            "  if ac and ac not in roots and os.path.isdir(ac):\n"
+            "    roots.append(ac)\n"
+            "blocked_roots = {'/tests', '/grader', '/verifier', '/evaluation', '/logs/verifier'}\n"
+            "blocked_names = {'test' + '_outputs.py', 'grade' + '_task.py', 'verify' + '_submission.py'}\n"
             "seen = set()\n"
             "count = 0\n"
             "for r in roots:\n"
             "  if not os.path.isdir(r):\n"
             "    continue\n"
             "  for dp, dns, fns in os.walk(r, followlinks=False):\n"
-            "    dns[:] = [d for d in dns if d not in {'.git','__pycache__','node_modules','.venv','venv','_vanguard','.apps_data'}]\n"
+            "    dp_norm = os.path.abspath(dp).replace('\\\\', '/').rstrip('/') or '/'\n"
+            "    if dp_norm in blocked_roots or any(dp_norm.startswith(br + '/') for br in blocked_roots):\n"
+            "      dns[:] = []\n"
+            "      continue\n"
+            "    kept_dns = []\n"
+            "    for d in dns:\n"
+            "      if d in {'.git','__pycache__','node_modules','.venv','venv','_vanguard','.apps_data'}:\n"
+            "        continue\n"
+            "      cd_norm = os.path.abspath(os.path.join(dp, d)).replace('\\\\', '/').rstrip('/')\n"
+            "      if cd_norm in blocked_roots:\n"
+            "        continue\n"
+            "      kept_dns.append(d)\n"
+            "    dns[:] = kept_dns\n"
             "    for fn in fns:\n"
+            "      if fn.lower() in blocked_names:\n"
+            "        continue\n"
             "      fp = os.path.abspath(os.path.join(dp, fn))\n"
             "      if fp in seen:\n"
             "        continue\n"
@@ -488,10 +610,101 @@ class VanguardAgent:
             "        break\n"
             "    if count >= 6000:\n"
             "      break\n"
+            f"py_mods = {_ENV_PROBE_PY_MODULES!r}\n"
+            "py_present = []\n"
+            "py_missing = []\n"
+            "for mod in py_mods:\n"
+            "  try:\n"
+            "    spec = importlib.util.find_spec(mod)\n"
+            "  except Exception:\n"
+            "    spec = None\n"
+            "  if spec is not None:\n"
+            "    py_present.append(mod)\n"
+            "  else:\n"
+            "    py_missing.append(mod)\n"
+            f"cli_bins = {_ENV_PROBE_CLI_BINS!r}\n"
+            "cli_present = [b for b in cli_bins if shutil.which(b)]\n"
+            "mirrors = []\n"
+            f"for p1, p2 in (('/filesystem', '/filesystem/filesystem'), ({work_str!r}.rstrip('/') or '/app/files', ({work_str!r}.rstrip('/') or '/app/files') + '/filesystem')):\n"
+            "  if os.path.isdir(p1) and os.path.isdir(p2) and os.path.realpath(p1) != os.path.realpath(p2):\n"
+            "    pair = f'{p1} <-> {p2}'\n"
+            "    if pair not in mirrors:\n"
+            "      mirrors.append(pair)\n"
+            "verified_anchor = ''\n"
+            "for ac in anchor_cands:\n"
+            "  if ac and os.path.isdir(ac):\n"
+            "    verified_anchor = ac\n"
+            "    break\n"
+            f"print({_ENV_META_BEGIN!r})\n"
+            "print(json.dumps({'py_present': py_present, 'py_missing': py_missing, 'cli_present': cli_present, 'mirrors': mirrors, 'verified_anchor': verified_anchor}, ensure_ascii=False))\n"
+            f"print({_ENV_META_END!r})\n"
         )
 
+    @staticmethod
+    def _format_human_bytes(size_bytes: int) -> str:
+        if size_bytes < 1024:
+            return f"{size_bytes} B"
+        if size_bytes < 1024 * 1024:
+            return f"{size_bytes / 1024.0:.1f} KB"
+        return f"{size_bytes / (1024.0 * 1024.0):.2f} MB"
+
+    def _format_env_snapshot(
+        self,
+        entries: list[str],
+        meta: dict[str, Any],
+    ) -> str:
+        """Formats deterministic, sorted Pre-Turn-1 container recon snapshot for `messages[1]`."""
+        lines: list[str] = []
+        py_present = list(meta.get("py_present") or [])
+        py_missing = list(meta.get("py_missing") or [])
+        cli_present = list(meta.get("cli_present") or [])
+        mirrors = list(meta.get("mirrors") or [])
+        verified_anchor = str(meta.get("verified_anchor") or "").strip()
+
+        if verified_anchor:
+            lines.append(f"verified_project_anchor: {verified_anchor}")
+        if py_present:
+            lines.append("installed_python_packages: " + ", ".join(py_present))
+        if py_missing:
+            lines.append("missing_python_packages: " + ", ".join(py_missing))
+        if cli_present:
+            lines.append("installed_cli_tools: " + ", ".join(cli_present))
+        if mirrors:
+            lines.append(
+                "dual_filesystem_mirrors_detected: "
+                + "; ".join(mirrors)
+                + " (mirror identical final deliverables to both roots!)"
+            )
+
+        parsed_files: list[tuple[str, int]] = []
+        for entry in entries:
+            if "|" not in entry:
+                continue
+            fp, raw_sz = entry.rsplit("|", 1)
+            try:
+                sz = int(raw_sz.strip())
+            except ValueError:
+                sz = 0
+            parsed_files.append((fp.replace("\\", "/"), sz))
+        parsed_files.sort(key=lambda item: item[0])
+
+        total_files = len(parsed_files)
+        if total_files > 0:
+            shown = parsed_files[:MAX_ENV_SNAPSHOT_FILES]
+            lines.append(
+                f"workspace_file_inventory (showing {len(shown)} of {total_files} files):"
+            )
+            for fp, sz in shown:
+                lines.append(f"  - {fp} ({self._format_human_bytes(sz)})")
+            if total_files > len(shown):
+                lines.append(
+                    f"  ... (+{total_files - len(shown)} more files; inspect subdirectories via python3 if needed)"
+                )
+
+        return "\n".join(lines).strip()
+
     async def _capture_baseline_snapshot(self) -> list[str] | None:
-        """Captures initial workspace file paths & sizes + prepares `scratch_root`."""
+        """Captures initial workspace file paths/sizes + zero-token container recon & project anchor."""
         py_code = self._build_baseline_snapshot_script()
         cmd = f"python3 -c {shlex.quote(py_code)}"
         try:
@@ -503,11 +716,36 @@ class VanguardAgent:
         if int(res.get("exit_code", 1) or 0) != 0:
             return None
         raw_out = str(res.get("output") or "")
+
+        meta_obj: dict[str, Any] = {}
+        body_for_entries = raw_out
+        if _ENV_META_BEGIN in raw_out and _ENV_META_END in raw_out:
+            b_idx = raw_out.index(_ENV_META_BEGIN)
+            e_idx = raw_out.index(_ENV_META_END, b_idx + len(_ENV_META_BEGIN))
+            meta_raw = raw_out[b_idx + len(_ENV_META_BEGIN) : e_idx].strip()
+            body_for_entries = (
+                raw_out[:b_idx] + "\n" + raw_out[e_idx + len(_ENV_META_END) :]
+            )
+            try:
+                loaded = json.loads(meta_raw)
+                if isinstance(loaded, dict):
+                    meta_obj = loaded
+            except ValueError:
+                meta_obj = {}
+
         entries = [
             ln.strip()
-            for ln in raw_out.splitlines()
+            for ln in body_for_entries.splitlines()
             if ln.strip() and "|" in ln
         ]
+        self._env_meta = meta_obj
+        verified_anchor = str(meta_obj.get("verified_anchor") or "").strip()
+        if verified_anchor:
+            self.workspace_tools.set_anchor_dir(verified_anchor)
+            self.project_anchor = self.workspace_tools.anchor_dir or verified_anchor
+        else:
+            self.project_anchor = None
+        self.env_snapshot_text = self._format_env_snapshot(entries, meta_obj)
         return entries
 
     async def _read_register_mcp_items(self) -> list[dict[str, Any]]:
@@ -582,24 +820,121 @@ class VanguardAgent:
             self._last_fs_sync_mcp_seq = latest_w
 
     async def _run_audit_gate(
-        self, *, render_visuals: bool = True
+        self,
+        *,
+        render_visuals: bool = True,
+        quarantine_clutter: bool = False,
     ) -> AuditReport:
         left = self.session.time_left()
         audit_timeout = 90.0
         if left is not None:
             audit_timeout = max(10.0, min(90.0, left * 0.30))
+        extra_scan = [self.project_anchor] if self.project_anchor else None
         report = await run_container_audit(
             self.session.exec,
             self.session.workdir,
             baseline_snapshot=self.baseline_snapshot,
+            extra_paths=extra_scan,
             render_visuals=bool(
                 render_visuals and self.model_client.profile.supports_vision
             ),
             scratch_root=self.scratch_root,
+            quarantine_clutter=quarantine_clutter,
             timeout_sec=audit_timeout,
         )
         self.last_audit_report = report
         return report
+
+    async def _auto_patch_ooxml_and_capture_snapshot(
+        self, report: AuditReport
+    ) -> AuditReport:
+        """Inject `<v>` cached values into uncached `.xlsx`/`.zip` formulas and snapshot `output/`."""
+        if report.files:
+            patch_info = await patch_session_deliverables_ooxml(
+                self.session,
+                report.files,
+                max_file_bytes=MAX_VERIFIED_SNAPSHOT_BYTES,
+            )
+            if patch_info.get("patched_files"):
+                await self.session.log(
+                    f"agent_loop: Serve-side OOXML verifier injected {patch_info['total_injected_cells']} "
+                    f"cached <v> formula cell(s) across {len(patch_info['patched_files'])} deliverable(s)"
+                )
+                await self._sync_dual_filesystem_after_mcp(force=True)
+                report = await self._run_audit_gate(render_visuals=False)
+
+        if report.ok and report.files:
+            snap: dict[str, bytes] = {}
+            used_bytes = 0
+            for f in report.files:
+                p = str(f.get("path") or "").strip()
+                sz = int(f.get("size_bytes", 0) or 0)
+                base = p.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+                if not p or sz <= 0 or base.startswith(".") or base == "__init__.py":
+                    continue
+                if used_bytes + sz > MAX_VERIFIED_SNAPSHOT_BYTES:
+                    snap.clear()
+                    break
+                try:
+                    raw = await self.session.read_file(p)
+                    snap[p] = raw
+                    used_bytes += len(raw)
+                except Cancelled:
+                    raise
+                except Exception:  # noqa: BLE001
+                    snap.clear()
+                    break
+            if snap:
+                self.verified_snapshot = snap
+                self.verified_snapshot_revision = max(1, self._deliverable_revision)
+        return report
+
+    async def _restore_verified_snapshot_if_corrupt(
+        self, current_report: AuditReport | None = None
+    ) -> AuditReport | None:
+        """Restore last Gate-1-verified `VerifiedSnapshot` if `output/` was emptied or corrupted."""
+        if not self.verified_snapshot:
+            return current_report
+        probe = current_report
+        if probe is None and self.enable_auto_audit:
+            try:
+                probe = await self._run_audit_gate(render_visuals=False)
+            except Cancelled:
+                raise
+            except Exception:  # noqa: BLE001
+                probe = None
+        if probe is None:
+            return current_report
+
+        valid_now = [
+            f
+            for f in probe.files
+            if int(f.get("size_bytes", 0) or 0) > 0
+            and not str(f.get("path") or "").rsplit("/", 1)[-1].startswith(".")
+        ]
+        if probe.ok and valid_now:
+            return probe
+
+        restored_count = 0
+        for p, raw_bytes in self.verified_snapshot.items():
+            try:
+                await self.session.write_file(p, raw_bytes, append=False)
+                restored_count += 1
+            except Cancelled:
+                raise
+            except Exception:  # noqa: BLE001
+                continue
+        if restored_count > 0:
+            await self._sync_dual_filesystem_after_mcp(force=True)
+            await self.session.log(
+                f"agent_loop: VerifiedSnapshot ROLLBACK restored {restored_count} verified "
+                f"deliverable file(s) (rev v{self.verified_snapshot_revision}) after late corruption/deletion"
+            )
+            try:
+                return await self._run_audit_gate(render_visuals=False)
+            except Exception:  # noqa: BLE001
+                return probe
+        return probe
 
     async def _challenger_complete(
         self,
@@ -630,6 +965,11 @@ class VanguardAgent:
     ) -> str | list[dict[str, Any]]:
         """Executes strictly read-only / recompute tools inside `VeriHarnessChallenger`."""
         if name == "read_file":
+            guard_err = check_fair_play_access(
+                "read_file", args, base_dir=self.workspace_tools.effective_workdir
+            )
+            if guard_err is not None:
+                return guard_err
             out = await self.workspace_tools.execute(
                 "read_file", args, finish_margin=self.finish_margin_sec * 0.5
             )
@@ -639,11 +979,13 @@ class VanguardAgent:
 
         if name == "bash_readonly_check":
             cmd = str(args.get("command") or "")
-            if _FORBIDDEN_APPS_DATA_RE.search(cmd):
-                return (
-                    "error: direct bash access to `/app/tools/.apps_data` is forbidden; "
-                    "use `mcp_search` and read-only `mcp_call`."
-                )
+            guard_err = check_fair_play_access(
+                "bash_readonly_check",
+                {"command": cmd},
+                base_dir=self.workspace_tools.effective_workdir,
+            )
+            if guard_err is not None:
+                return guard_err
             t_sec = positive_int(args.get("timeout_sec"), 60, 180)
             return await self.workspace_tools.bash(
                 command=cmd,
@@ -725,7 +1067,12 @@ class VanguardAgent:
             and self.baseline_snapshot is not None
         )
 
-        if name == "bash":
+        fair_play_err = check_fair_play_access(
+            name, args, base_dir=self.workspace_tools.effective_workdir
+        )
+        if fair_play_err is not None:
+            output = fair_play_err
+        elif name == "bash":
             cmd = str(args.get("command") or "")
             if _FORBIDDEN_APPS_DATA_RE.search(cmd):
                 output = (
@@ -777,9 +1124,25 @@ class VanguardAgent:
                     self._stale_lock_turns = 0
                     stale_sync_locked = False
                 self.mutated_workspace = True
+                if self._last_written_generator_script:
+                    gen_base = os.path.basename(self._last_written_generator_script)
+                    if gen_base and gen_base in cmd:
+                        self._last_written_generator_executed = True
                 output = await self.workspace_tools.execute(
                     "bash", args, finish_margin=self.finish_margin_sec
                 )
+                if (
+                    isinstance(output, str)
+                    and len(cmd) > 12_000
+                    and "<<" in cmd
+                    and ".py" in cmd
+                    and "/tmp/_vanguard/" in cmd
+                ):
+                    output = (
+                        f"{output}\n\n[TOKEN EFFICIENCY TIP: You rewrote a {len(cmd):,}-char Python "
+                        "script via bash heredoc; for future updates use surgical `edit_file(path=...)` "
+                        "patches to save ~10k output tokens and keep KV prefix cache unbroken!]"
+                    )
                 bash_succeeded = bool(
                     isinstance(output, str) and _BASH_ZERO_EXIT_RE.match(output)
                 )
@@ -840,6 +1203,13 @@ class VanguardAgent:
                 self._needs_high_effort_next = True
             target_p = str(args.get("path") or "")
             is_scratch_write = target_p.startswith(self.scratch_root) or target_p.startswith("/tmp/")
+            if (
+                is_scratch_write
+                and not (isinstance(output, str) and output.lstrip().lower().startswith("error:"))
+                and _GENERATOR_SCRIPT_NAME_RE.search(os.path.basename(target_p))
+            ):
+                self._last_written_generator_script = target_p
+                self._last_written_generator_executed = False
             if gate_Locked and isinstance(output, str) and not is_scratch_write:
                 found_now = await self._refresh_deliverable_status()
                 if found_now:
@@ -858,6 +1228,17 @@ class VanguardAgent:
                     )
         elif name == "read_file":
             req_path = str(args.get("path") or "")
+            req_norm = req_path.replace("\\", "/").strip()
+            is_emergency_blocked_read = bool(
+                self._in_emergency_packaging
+                and not (
+                    req_norm.endswith(".py")
+                    and (
+                        req_norm.startswith(self.scratch_root)
+                        or req_norm.startswith("/tmp/")
+                    )
+                )
+            )
             if gate_Locked:
                 self._locked_turns_without_deliverable += 1
                 output = (
@@ -865,6 +1246,13 @@ class VanguardAgent:
                     "on disk yet! Use data already extracted in `/tmp/_vanguard/` to write a complete, "
                     "non-empty v1 deliverable to the workspace `output/` directory FIRST; `read_file` "
                     "unlocks automatically as soon as v1 is on disk!"
+                )
+            elif is_emergency_blocked_read:
+                output = (
+                    "EMERGENCY PACKAGING WINDOW BLOCKED `read_file`: Do NOT read raw inputs or "
+                    "`extracted/` text dumps during emergency wrap-up! Immediately update/run your "
+                    "deliverable builder (`/tmp/_vanguard/generate_deliverables.py`) to write your "
+                    "latest solved results into `output/` and call `commit_final_summary`!"
                 )
             elif stale_sync_locked and self._stale_lock_turns < 4:
                 self._stale_lock_turns += 1
@@ -874,6 +1262,27 @@ class VanguardAgent:
                     f"Your workspace `output/` directory STILL holds stale deliverable revision v{self._deliverable_revision} "
                     f"from Turn {last_t}! Overwrite `output/` with your latest `/tmp/_vanguard/` calculations FIRST; "
                     "`read_file` unlocks automatically once `output/` is synced!"
+                )
+            elif (
+                self._is_image_path(req_path)
+                and not self._is_scratch_render_image(req_path)
+                and req_path.replace("\\", "/").strip() in self._read_image_paths
+            ):
+                output = (
+                    f"DUPLICATE IMAGE READ BLOCKED (`{req_path}` already inspected earlier in this session): "
+                    "Do NOT re-read static input drawings or tiles (each re-read wastes tokens and triggers "
+                    "cache-busting image eviction). Consult your already extracted notes/JSON in `/tmp/_vanguard/` "
+                    "and proceed directly with engineering calculations and deliverables."
+                )
+            elif (
+                self._is_input_tile_image(req_path)
+                and self._input_tile_reads >= MAX_INPUT_TILE_READS
+            ):
+                output = (
+                    f"INPUT TILE IMAGE CAP REACHED ({MAX_INPUT_TILE_READS}/{MAX_INPUT_TILE_READS} "
+                    "drawing crops already inspected): Stop generating/reading additional visual tiles so your "
+                    "prompt prefix cache and turn budget stay intact for solving and verifying deliverables. "
+                    "Use your already extracted drawing notes plus deterministic Python geometry/text inspection."
                 )
             elif self._is_scratch_render_image(req_path) and self._visual_render_reads >= MAX_VISUAL_RENDER_READS:
                 output = (
@@ -890,6 +1299,10 @@ class VanguardAgent:
                     self._stale_lock_turns = 0
                 if self._is_scratch_render_image(req_path):
                     self._visual_render_reads += 1
+                elif self._is_image_path(req_path):
+                    self._read_image_paths.add(req_path.replace("\\", "/").strip())
+                    if self._is_input_tile_image(req_path):
+                        self._input_tile_reads += 1
                 raw_out = await self.workspace_tools.execute(
                     "read_file", args, finish_margin=self.finish_margin_sec
                 )
@@ -1191,11 +1604,11 @@ class VanguardAgent:
             return messages
 
         has_mcp_mut = bool(self.mcp_supervisor.mutation_log)
-        soft_turn = max(6, min(12, self.max_turns // 5))
+        soft_turn = max(10, min(16, self.max_turns // 5))
         hard_turn = (
-            max(14, min(24, self.max_turns // 3 + 6))
+            max(20, min(28, self.max_turns // 3 + 4))
             if self.mcp_supervisor.has_tools
-            else max(10, min(18, self.max_turns // 3))
+            else max(16, min(24, self.max_turns // 3))
         )
         soft_cost = (
             self.max_task_cost_usd > 0.0
@@ -1263,15 +1676,29 @@ class VanguardAgent:
         if left is not None and left <= 4.0:
             return existing or "Task stopped at time limit."
 
+        wrap_cost_trigger = (
+            self.max_task_cost_usd * 0.85
+            if self.max_task_cost_usd >= 0.50
+            else self.max_task_cost_usd
+        )
+        cost_cap_triggered = bool(
+            self.max_task_cost_usd > 0.0
+            and self.session.estimated_cost_usd >= wrap_cost_trigger
+        )
+        effective_em_turns = (
+            min(self.wrap_up_tool_turns, 4)
+            if cost_cap_triggered
+            else self.wrap_up_tool_turns
+        )
         await self.session.log(
-            f"agent_loop: entering deadline wrap-up (time_left={left:.1f}s, emergency_tool_turns={self.wrap_up_tool_turns})"
+            f"agent_loop: entering deadline wrap-up (time_left={left:.1f}s, emergency_tool_turns={effective_em_turns})"
             if left is not None
-            else f"agent_loop: entering wrap-up (emergency_tool_turns={self.wrap_up_tool_turns})"
+            else f"agent_loop: entering wrap-up (emergency_tool_turns={effective_em_turns})"
         )
 
         work_msgs = list(messages)
         if (
-            self.wrap_up_tool_turns > 0
+            effective_em_turns > 0
             and tools
             and (left is None or left > 20.0)
         ):
@@ -1315,11 +1742,20 @@ class VanguardAgent:
                         {"role": "user", "content": EMERGENCY_PACKAGE_PROMPT + status_line},
                     ]
                 )
-                for em_idx in range(self.wrap_up_tool_turns):
+                for em_idx in range(effective_em_turns):
                     if self.session.cancelled.is_set():
                         raise Cancelled(self.session.cancel_reason or "cancelled")
                     rem_em = self.session.time_left()
                     if rem_em is not None and rem_em <= 12.0:
+                        break
+                    if (
+                        em_idx >= 1
+                        and self.max_task_cost_usd >= 0.50
+                        and self.session.estimated_cost_usd >= self.max_task_cost_usd * 1.05
+                    ):
+                        await self.session.log(
+                            f"agent_loop: hard emergency cost ceiling reached (${self.session.estimated_cost_usd:.4f} >= ${self.max_task_cost_usd * 1.05:.2f}); finishing wrap-up"
+                        )
                         break
                     try:
                         if self.compactor.should_compact(
@@ -1365,7 +1801,12 @@ class VanguardAgent:
                         )
                         em_tool_msgs, _ = await self._execute_turn_calls(em_reply.calls)
                         work_msgs.extend(em_tool_msgs)
-                        rem_turns = self.wrap_up_tool_turns - (em_idx + 1)
+                        work_msgs, _ = evict_old_images(
+                            work_msgs,
+                            keep_recent_images=self.keep_recent_images,
+                            evict_trigger_images=self.image_evict_trigger,
+                        )
+                        rem_turns = effective_em_turns - (em_idx + 1)
                         if only_commit and self._pending_committed_summary:
                             if (
                                 stale_at_wrap
@@ -1394,7 +1835,11 @@ class VanguardAgent:
                                     force=bool(self.enable_baseline_snapshot)
                                 )
                                 self.session.draft_final_message = self._pending_committed_summary
-                                return self._pending_committed_summary
+                                return await self._finalize_post_wrapup(
+                                    work_msgs,
+                                    self._pending_committed_summary,
+                                    tools=tools,
+                                )
                         if not self.has_valid_deliverable and rem_turns > 0:
                             work_msgs = merge_adjacent_users(
                                 [
@@ -1414,7 +1859,7 @@ class VanguardAgent:
                     # Model emitted no tool calls: only allow early exit if deliverable exists (or MCP task)
                     if not self.has_valid_deliverable and not self.mcp_supervisor.has_tools:
                         await self._refresh_deliverable_status()
-                    rem_turns = self.wrap_up_tool_turns - (em_idx + 1)
+                    rem_turns = effective_em_turns - (em_idx + 1)
                     if (
                         not self.has_valid_deliverable
                         and not self.mcp_supervisor.has_tools
@@ -1445,12 +1890,15 @@ class VanguardAgent:
                             force=bool(self.enable_baseline_snapshot)
                         )
                         self.session.draft_final_message = em_text
-                        return em_text
+                        return await self._finalize_post_wrapup(
+                            work_msgs, em_text, tools=tools
+                        )
                     break
             finally:
                 self._in_emergency_packaging = False
                 self._stale_deliverable_lock_active = False
 
+        await self._run_zero_cost_generator_rescue()
         await self._sync_dual_filesystem_after_mcp(
             force=bool(self.enable_baseline_snapshot)
         )
@@ -1478,13 +1926,25 @@ class VanguardAgent:
                 reasoning_effort=self._select_turn_effort(is_wrap_up=True),
             )
             text = _extract_reply_visible_text(reply)
+            if not text and tools:
+                rem2 = self.session.time_left()
+                if rem2 is None or rem2 > 8.0:
+                    reply2 = await self.model_client.complete(
+                        wrap_msgs,
+                        enable_cache=True,
+                        tools=tools,
+                        tool_choice="none",
+                        deadline_sec=max(2.0, rem2 - 3.0) if rem2 is not None else 60.0,
+                        reasoning_effort=self._select_turn_effort(is_wrap_up=True),
+                    )
+                    text = _extract_reply_visible_text(reply2)
             if self._pending_committed_summary and (
                 not text or len(text) < len(self._pending_committed_summary)
             ):
                 text = self._pending_committed_summary
             if text:
                 self.session.draft_final_message = text
-                return text
+                return await self._finalize_post_wrapup(work_msgs, text, tools=tools)
         except (
             OutOfTimeError,
             asyncio.TimeoutError,
@@ -1494,7 +1954,163 @@ class VanguardAgent:
             await self.session.log(
                 f"agent_loop: wrap-up call skipped/ended ({type(exc).__name__})"
             )
-        return str(self.session.effective_final_message).strip() or "Task completed."
+        fallback_txt = str(self.session.effective_final_message).strip() or "Task completed."
+        return await self._finalize_post_wrapup(work_msgs, fallback_txt, tools=tools)
+
+    async def _run_zero_cost_generator_rescue(self) -> bool:
+        """If the agent wrote a deliverable generator script in `/tmp/_vanguard/` but hit the
+        emergency turn/cost ceiling before executing it, run it once at $0.00 API cost."""
+        script_p = self._last_written_generator_script
+        if not script_p or self._last_written_generator_executed:
+            return False
+        rem = self.session.time_left()
+        if rem is not None and rem <= 25.0:
+            return False
+        import shlex
+
+        self._last_written_generator_executed = True
+        await self.session.log(
+            f"agent_loop: ZERO-COST GENERATOR RESCUE running unexecuted script {script_p} ($0.00 API)"
+        )
+        try:
+            res = await self.workspace_tools.execute(
+                "bash",
+                {"command": f"python3 {shlex.quote(script_p)}", "timeout_sec": 120},
+                finish_margin=self.finish_margin_sec,
+            )
+            ok = bool(isinstance(res, str) and _BASH_ZERO_EXIT_RE.match(res))
+            await self.session.log(
+                f"agent_loop: ZERO-COST GENERATOR RESCUE finished (ok={ok}, out={str(res)[:160]!r})"
+            )
+            if ok and self.baseline_snapshot is not None:
+                await self._refresh_deliverable_status()
+            return ok
+        except Cancelled:
+            raise
+        except Exception as exc:
+            await self.session.log(
+                f"agent_loop: ZERO-COST GENERATOR RESCUE skipped ({type(exc).__name__}: {exc})"
+            )
+            return False
+
+    async def _finalize_post_wrapup(
+        self,
+        work_msgs: list[dict[str, Any]],
+        candidate_text: str,
+        *,
+        tools: list[dict[str, Any]] | None = None,
+    ) -> str:
+        """Enforces post-wrapup OOXML cache injection, Gate 1 + Gate 2 (>300s), and snapshot rollback."""
+        if self._post_wrapup_verified or not self.enable_auto_audit:
+            return candidate_text
+        self._post_wrapup_verified = True
+
+        rem = self.session.time_left()
+        if rem is not None and rem <= 20.0:
+            return candidate_text
+
+        audit_rep: AuditReport | None = None
+        if self.baseline_snapshot is not None:
+            try:
+                audit_rep = await self._run_audit_gate(
+                    render_visuals=False, quarantine_clutter=True
+                )
+                audit_rep = await self._auto_patch_ooxml_and_capture_snapshot(audit_rep)
+                self._update_deliverable_flags_from_report(audit_rep)
+            except Cancelled:
+                raise
+            except Exception:  # noqa: BLE001
+                audit_rep = self.last_audit_report
+
+        cost_over_cap = bool(
+            self.max_task_cost_usd > 0.0
+            and self.session.estimated_cost_usd >= self.max_task_cost_usd * 1.10
+        )
+        can_post_verify = (
+            self.verify_max_rounds > 0
+            and bool(tools)
+            and not cost_over_cap
+            and (rem is None or rem > POST_WRAPUP_VERIFY_MIN_SEC)
+        )
+        repair_prompt: str | None = None
+        if can_post_verify:
+            if audit_rep is not None and not audit_rep.ok:
+                repair_prompt = (
+                    "POST-WRAPUP GATE 1 AUDIT FAILED:\n"
+                    f"{audit_rep.format_for_prompt()}\n"
+                    "Fix every critical deliverable error immediately and call `commit_final_summary`."
+                )
+            else:
+                verdict = await self.challenger.verify(
+                    instruction=self.session.instruction,
+                    candidate_summary=candidate_text,
+                    audit_report=audit_rep,
+                    workdir=self.session.workdir,
+                    time_left_sec=self.session.time_left(),
+                    mcp_directory_summary=self.mcp_supervisor.challenger_telemetry_summary(),
+                    has_mcp=self.mcp_supervisor.has_tools,
+                )
+                if not verdict.passed and not verdict.skipped:
+                    repair_prompt = build_challenger_feedback_message(
+                        verdict.issues, verdict.summary
+                    )
+
+        if repair_prompt and tools:
+            rep_msgs = merge_adjacent_users(
+                [*work_msgs, {"role": "user", "content": repair_prompt}]
+            )
+            for _ in range(2):
+                rem_r = self.session.time_left()
+                if rem_r is not None and rem_r <= 30.0:
+                    break
+                try:
+                    r_reply, rep_msgs = await self._complete_with_overflow_recovery(
+                        rep_msgs,
+                        tools=tools,
+                        tool_choice="auto",
+                        enable_cache=True,
+                        reserve_sec=15.0,
+                        reasoning_effort=self._select_turn_effort(is_wrap_up=True),
+                    )
+                except Exception:  # noqa: BLE001
+                    break
+                rep_msgs.append(r_reply.to_message())
+                if r_reply.calls:
+                    t_msgs, _ = await self._execute_turn_calls(r_reply.calls)
+                    rep_msgs.extend(t_msgs)
+                    if self._pending_committed_summary:
+                        candidate_text = self._pending_committed_summary
+                    continue
+                vis_r = _extract_reply_visible_text(r_reply)
+                if self._pending_committed_summary and (
+                    not vis_r or len(vis_r) < len(self._pending_committed_summary)
+                ):
+                    candidate_text = self._pending_committed_summary
+                elif vis_r:
+                    candidate_text = vis_r
+                break
+
+            if self.baseline_snapshot is not None:
+                try:
+                    audit_rep = await self._run_audit_gate(
+                        render_visuals=False, quarantine_clutter=True
+                    )
+                    audit_rep = await self._auto_patch_ooxml_and_capture_snapshot(audit_rep)
+                except Cancelled:
+                    raise
+                except Exception:  # noqa: BLE001
+                    pass
+
+        audit_rep = await self._restore_verified_snapshot_if_corrupt(audit_rep)
+        await self._sync_dual_filesystem_after_mcp(force=bool(self.enable_baseline_snapshot))
+        synced = synchronize_final_message_with_deliverables(
+            candidate_text,
+            audit_report=audit_rep,
+            mutation_log=self.mcp_supervisor.mutation_log,
+            verified_deliverable_paths=self.verified_deliverable_paths,
+        )
+        self.session.draft_final_message = synced
+        return synced
 
     async def run(self) -> str:
         """Executes the full PLE-Vanguard solve -> audit -> Challenger -> repair loop."""
@@ -1503,19 +2119,28 @@ class VanguardAgent:
 
         if self.enable_baseline_snapshot:
             self.baseline_snapshot = await self._capture_baseline_snapshot()
-            try:
-                await self.session.write_file(
-                    f"{self.scratch_root}/eng_toolkit.py",
-                    ENG_TOOLKIT_SOURCE,
-                    append=False,
-                )
-            except Cancelled:
-                raise
-            except TaskError:
-                pass
+            for helper_name, helper_src in (
+                ("eng_toolkit.py", ENG_TOOLKIT_SOURCE),
+                ("eng_standards_50.py", ENG_STANDARDS_50_SOURCE),
+                ("ooxml_verifier.py", OOXML_VERIFIER_SOURCE),
+                ("drawing_tiler.py", DRAWING_TILER_SOURCE),
+            ):
+                if not helper_src:
+                    continue
+                try:
+                    await self.session.write_file(
+                        f"{self.scratch_root}/{helper_name}",
+                        helper_src,
+                        append=False,
+                    )
+                except Cancelled:
+                    raise
+                except TaskError:
+                    pass
 
         mcp_summary = self.mcp_supervisor.directory_summary()
         tools = self.build_tools()
+        self._initial_tools_digest = compute_tools_schema_digest(tools)
 
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": STATIC_SYSTEM_PROMPT},
@@ -1526,6 +2151,8 @@ class VanguardAgent:
                     workdir=self.session.workdir,
                     time_limit_sec=self.session.time_limit_sec,
                     mcp_directory_summary=mcp_summary,
+                    env_snapshot=self.env_snapshot_text,
+                    project_anchor=self.project_anchor or "",
                 ),
             },
         ]
@@ -1546,13 +2173,18 @@ class VanguardAgent:
             if left is not None and left <= self.finish_margin_sec:
                 return await self._wrap_up_before_deadline(messages, tools=tools)
 
+            wrap_cost_trigger = (
+                self.max_task_cost_usd * 0.85
+                if self.max_task_cost_usd >= 0.50
+                else self.max_task_cost_usd
+            )
             if (
                 self.max_task_cost_usd > 0.0
-                and self.session.estimated_cost_usd >= self.max_task_cost_usd
+                and self.session.estimated_cost_usd >= wrap_cost_trigger
             ):
                 await self.session.log(
-                    f"agent_loop: cost cap reached (${self.session.estimated_cost_usd:.4f} "
-                    f">= ${self.max_task_cost_usd:.2f}); wrapping up cleanly"
+                    f"agent_loop: cost cap reserve reached (${self.session.estimated_cost_usd:.4f} "
+                    f">= ${wrap_cost_trigger:.2f} of ${self.max_task_cost_usd:.2f}); wrapping up cleanly"
                 )
                 return await self._wrap_up_before_deadline(messages, tools=tools)
 
@@ -1631,6 +2263,16 @@ class VanguardAgent:
                     reply.calls
                 )
                 messages.extend(tool_msgs)
+                messages, evicted_imgs = evict_old_images(
+                    messages,
+                    keep_recent_images=self.keep_recent_images,
+                    evict_trigger_images=self.image_evict_trigger,
+                )
+                if evicted_imgs > 0:
+                    await self.session.log(
+                        f"agent_loop: batched image eviction replaced {evicted_imgs} older image(s) "
+                        f"(trigger={self.image_evict_trigger}, keeping {self.keep_recent_images} most recent)"
+                    )
 
                 if doom_warnings:
                     messages = merge_adjacent_users(
@@ -1735,7 +2377,12 @@ class VanguardAgent:
             )
 
             if can_run_gate1 and (self.enable_auto_audit or self.mutated_workspace):
-                audit_report = await self._run_audit_gate(render_visuals=True)
+                audit_report = await self._run_audit_gate(
+                    render_visuals=True, quarantine_clutter=True
+                )
+                audit_report = await self._auto_patch_ooxml_and_capture_snapshot(
+                    audit_report
+                )
                 has_non_empty_deliv = self._update_deliverable_flags_from_report(audit_report)
                 if (
                     not self.mcp_supervisor.has_tools
@@ -1844,13 +2491,20 @@ class VanguardAgent:
                     )
 
             # Both gates passed (or safely skipped under budget with zero critical audit errors)
+            audit_report = await self._restore_verified_snapshot_if_corrupt(audit_report)
             await self._sync_dual_filesystem_after_mcp(
                 force=bool(self.enable_baseline_snapshot)
             )
-            final_answer = (
+            raw_final_answer = (
                 candidate_summary
                 or str(self.session.effective_final_message).strip()
                 or "Task completed."
+            )
+            final_answer = synchronize_final_message_with_deliverables(
+                raw_final_answer,
+                audit_report=audit_report,
+                mutation_log=self.mcp_supervisor.mutation_log,
+                verified_deliverable_paths=self.verified_deliverable_paths,
             )
             self.session.verified_final_message = final_answer
             self.session.draft_final_message = final_answer

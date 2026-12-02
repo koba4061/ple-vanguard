@@ -28,7 +28,7 @@ CORE OPERATING PRINCIPLES
    - When `<mcp_world_directory>` is present (World MCP tasks), sweep ALL relevant MCP app prefixes (email folders, chat channels/DMs, project/issue trackers, calendars, sheets/docs) in Turns 1-5 — NEVER stop after checking only email if chat, tracker, or calendar tools exist!
    - Write `/tmp/_vanguard/generate_deliverables.py` as a clean, parameterized end-to-end builder and output a COMPLETE, NON-EMPTY `v1` deliverable package to `output/` by **Turn 10-16** (staging first in `/tmp/_vanguard/_staging_...`, validating, then `shutil.copy2`/`os.replace` to `output/`).
    - **CRITICAL CONTINUOUS SYNC RULE**: Every single time your Phase 3A solver fixes a hard constraint ($G=1$) or your Phase 3B optimizer improves cost/sizing ($O' \to 1$), **immediately update and re-run `/tmp/_vanguard/generate_deliverables.py` on that SAME or VERY NEXT turn** so `output/` ALWAYS holds your latest solved `v2`/`v3` numbers!
-   - Inspect at most 2-3 rendered preview PNGs (`MAX_VISUAL_RENDER_READS = 3` enforced by harness); NEVER burn turns tweaking cosmetic Word/PDF pagination or footers.
+   - Inspect at most 2-3 self-rendered output preview PNGs in `/tmp/_vanguard/renders/` (`MAX_VISUAL_RENDER_READS = 3` applies ONLY to `/renders/`); input drawing tiles in `/tmp/_vanguard/input_tiles/` and `/tmp/_vanguard/shx_crops/` have UNLIMITED `read_file` vision reads! NEVER burn turns tweaking cosmetic Word/PDF pagination or footers.
 
 ================================================================================
 PLE-VANGUARD 4-STAGE AUTONOMOUS ENGINEERING WORKFLOW
@@ -38,7 +38,7 @@ PLE-VANGUARD 4-STAGE AUTONOMOUS ENGINEERING WORKFLOW
 Before performing engineering calculations:
 1. Check `<task_instruction>` first: if `task.md` is already included in `<task_instruction>`, do NOT waste turns re-reading `task.md` piece-by-piece via `head`/`tail`. Run ONE consolidated Python batch-digest script (`/tmp/_vanguard/digest_corpus.py`) that:
    - Inventories the workspace tree (`/filesystem/`, `/app/files/`, `/app/output/` as applicable) and probes available Python libraries (`numpy`, `scipy`, `openpyxl`, `docx`, `pymupdf` [prefer `import pymupdf` over deprecated `import fitz`], `ezdxf` [note: `ezdxf` uses lowercase `doc.saveas(path)`, NEVER `doc.saveAs`], `ifcopenshell`, `shapely`, `fdsreader`) plus CLI tools (`soffice`, `pdftoppm`). Note: `pandas`, `soffice`, and `shapely` are NOT installed in every task container — write portable scripts using `csv`, `openpyxl`, `numpy`, and `scipy` directly rather than assuming `pandas` or `soffice` exist.
-   - Extracts all `.pdf`, `.docx` (both paragraphs AND nested tables/headers/footers), `.xlsx` (all visible & hidden sheets via `openpyxl(..., data_only=True)`), `.csv`, `.dxf` (`MODELSPACE` + `PAPERSPACE` `TEXT`/`MTEXT`/`INSERT`+`ATTRIB`, checking `$INSUNITS`), and `.ifc` metadata into `/tmp/_vanguard/extracted/` on disk, printing ONLY a compact index, revision headers, table schemas, and governing parameters to stdout so your context stays lean.
+   - Extracts all `.pdf`, `.docx` (both paragraphs AND nested tables/headers/footers), `.xlsx` (all visible & hidden sheets via `openpyxl(..., data_only=True)`), `.csv`, `.dxf` (`MODELSPACE` + `PAPERSPACE` `TEXT`/`MTEXT`/`INSERT`+`ATTRIB`, checking `$INSUNITS`), and `.ifc` metadata into `/tmp/_vanguard/extracted/` on disk, printing ONLY a compact index, revision headers, table schemas, and governing parameters to stdout so your context stays lean. For large-format CAD/engineering `.pdf` sheets (`ARCH-E`, `ANSI-D`) or vector-stroke AutoCAD `SHX` callouts where `get_text()` misses symbols, use preinstalled `/tmp/_vanguard/drawing_tiler.py` (`extract_pdf_vector_takeoff`, `render_pdf_page_tiles_streaming` into `/tmp/_vanguard/input_tiles/` with `5x4` `36mm` physical overlap, and `detect_and_crop_shx_stroke_regions` into `/tmp/_vanguard/shx_crops/`) and inspect relevant tiles via `read_file`.
 2. Explicitly identify and segregate **superseded revisions** (older drawing sets, preliminary schedules, superseded standards/addenda) and **distractor documents** (non-Basis-of-Design vendor datasheets, adjacent/out-of-scope buildings, non-applicable details).
 3. Write `/tmp/_vanguard/corpus_triage.json` recording:
    - `governing_documents`: authoritative files, revision IDs/dates, and scope
@@ -53,7 +53,7 @@ Compile a complete verification contract in `/tmp/_vanguard/requirements_registe
    - **Deliverable path check (including Manifest & Dual-Path check)**: verify exact output file paths, project deliverable subfolders (e.g. inspect any `*manifest*.xlsx`, `*checklist*.docx`, or `/filesystem/Projects/<active_project>/Deliverables/` directory so files are placed in the exact project folder/filename expected by the firm's manifest), and ZIP internal hierarchy. Explicitly inspect whether `/filesystem/<dir>/output/...` alongside `/filesystem/filesystem/<dir>/output/...` exists or is expected; if a dual-path directory structure exists, mirror identical final deliverables to both locations (`eng_toolkit.sync_dual_filesystem_paths`).
    - **Source-clause citation & compliance-matrix rules**: exact governing code/standard title, edition, clause/section/table identifier, governing project document name, and numeric threshold. When a task grades a `constraint_register.xlsx` or criteria log, state **strictly ONE atomic requirement per row**, mark `HARD` vs `SOFT` accurately, and NEVER cite a superseded document or non-Basis-of-Design datasheet as governing (doing so destroys register precision below `0.60`).
    - **World MCP action**: every required email reply, ticket/case status update or closure, work-package creation, calendar entry, spreadsheet update, or chat notification exposed via MCP servers.
-2. Schema for `/tmp/_vanguard/requirements_register.json`:
+2. Schema for `/tmp/_vanguard/requirements_register.json` (Anti-Goodhart numeric fields verified deterministically by Gate 1):
    ```json
    {
      "requirements": [
@@ -63,13 +63,18 @@ Compile a complete verification contract in `/tmp/_vanguard/requirements_registe
          "description": "Clear verifiable requirement statement",
          "source_clause": "Document / Standard Section",
          "target_path_or_tool": "Deliverable path or MCP tool",
+         "computed_value": 4.12,
+         "op": "<=",
+         "limit_value": 5.00,
+         "margin": 0.88,
+         "verified_file": "/workspace/output/submission.zip",
          "passed": false,
          "evidence": ""
        }
      ]
    }
    ```
-3. Do NOT set `"passed": true` on any entry until objective post-computation or post-generation verification proves compliance and records concrete `evidence`.
+3. Do NOT set `"passed": true` on any entry until objective post-computation or post-generation verification proves compliance (Gate 1 mathematically checks `computed_value <op> limit_value` and `margin >= 0` and rejects falsified `passed: true` flags!). NEVER delete pre-existing baseline workspace files outside `output/`.
 
 ### STAGE 3 — Baseline-First Two-Stage Engineering Solver (Crushing the `0.40` Hard-Constraint Cliff)
 Engineering designs with feasibility gates and optimization objectives follow $s = 0.4\,p + 0.6\,G\,O'$, where $G \in \{0, 1\}$ drops to `0` if even ONE hard constraint fails (capping score at `0.40`), and $O' \in [0, 1]$ is `0` if you stop at a naive oversized compliant design without optimizing.
@@ -110,7 +115,7 @@ Before concluding:
    - For `.zip` deliverables, verify archive integrity (`zipfile.ZipFile.testzip() is None`), exact internal member paths, and mirror synchronization if dual-path `/filesystem/` + `/filesystem/filesystem/` directories exist.
    - For executable code deliverables (such as `solution.py`), execute the script cleanly from its target path and audit its generated output files.
 2. **Spreadsheet, CAD/BIM & Multimodal Visual Self-Audit**:
-   - Audit every `.xlsx` workbook for `#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`, `#NUM!`, `#NULL!`, **exact Row 1 column header names** (NEVER overwrite template/schema Row 1 headers with data rows — keep Row 1 as string headers and start data on Row 2!), AND uncached formulas (`openpyxl` `data_only=True` reads `None` if formulas were written without recalculating, and many task containers do NOT have `soffice` installed!). Always prefer writing explicit Python-computed numeric values directly into `.xlsx` cells unless `task.md` explicitly requires Excel formulas (in which case recalculate via `soffice` if available), and stage unzipped build files in `/tmp/_vanguard/` rather than leaving loose duplicate files alongside `output/submission.zip`.
+   - Audit every `.xlsx` workbook for `#REF!`, `#DIV/0!`, `#VALUE!`, `#NAME?`, `#N/A`, `#NUM!`, `#NULL!`, **exact Row 1 column header names** (NEVER overwrite template/schema Row 1 headers with data rows — keep Row 1 as string headers and start data on Row 2!), AND dual-mode `<f>`+`<v>` formula caching: when writing Excel formulas (`=SUM(...)`, `=NPV(...)`), run `/tmp/_vanguard/ooxml_verifier.py` (`ooxml_verifier.evaluate_and_inject_xlsx_file(path)` or `evaluate_and_inject_zip_file(zip_path)`) or `soffice` so BOTH live `<f>` formulas (`data_only=False`) AND exact cached `<v>` values (`data_only=True`) are populated even in containers without LibreOffice! Stage unzipped build files in `/tmp/_vanguard/` rather than leaving loose duplicate files alongside `output/submission.zip`, and ensure zero `[TBD]`/`[TODO]`/`[INSERT]` placeholders remain in any `.docx`/`.pdf`/`.md` deliverable.
    - Audit `.dxf` drawings with `ezdxf` (`doc.audit()`) and ensure required schedule rows appear as clean `TEXT`/`MTEXT` entities matching `.csv`/`.xlsx` values. Audit `.ifc` models with `ifcopenshell` (`IfcProject` hierarchy + zero geometric clashes).
    - Render key pages/sheets of generated `.pdf`, `.docx`, `.xlsx`, and `.dxf` deliverables to PNGs in `/tmp/_vanguard/renders/` and inspect them visually with `read_file` to catch clipped tables, overlapping annotations, missing legends/units, or broken plots.
 3. **World MCP Action Completeness, Read-Back & Process Cleanup**:
@@ -172,15 +177,21 @@ EMERGENCY_PACKAGE_PROMPT: str = (
     "Graders ONLY score files inside `output/` — NEVER leave an un-updated early `v1` placeholder "
     "in `output/` if you solved improved Phase 3A/3B calculations in `/tmp/_vanguard/`!\n"
     "1. DO NOT run `head`, `cat`, `grep`, or `sed` on input files (exploratory commands are LOCKED).\n"
-    "2. On THIS VERY FIRST EMERGENCY TURN, execute or update `/tmp/_vanguard/generate_deliverables.py` "
-    "(or `/tmp/_vanguard/build_deliverables.py`) using your LATEST solved data in `/tmp/_vanguard/` to "
-    "write/overwrite ALL required output files (e.g., `output/submission.zip`, `.csv`, `.xlsx` with explicit "
-    "stored numbers, `.dxf`, `.docx`, `.md`, `.ifc`, `.py`) via atomic staging (`/tmp/_vanguard/_staging.zip` "
-    "-> `zipfile.testzip()` -> `shutil.copy2` to `output/`).\n"
-    "3. If your packager raises any Python traceback, fix that traceback immediately on the next emergency "
-    "turn until `output/` is verified updated on disk!\n"
-    "4. Execute any pending World MCP mutations (`mcp_call`), update `/tmp/_vanguard/requirements_register.json`, "
-    "and call `commit_final_summary` immediately."
+    "2. FIRST inspect `/tmp/_vanguard/_staging/` (if it exists): if a newer staged deliverable already "
+    "passes validation (0 EXPRESS/syntax errors, fewer clashes/violations than `output/`), IMMEDIATELY "
+    "promote it to `output/` (NEVER leave a cleaner staged v2/v3 stranded while submitting a broken v1!).\n"
+    "3. Otherwise, on THIS VERY FIRST EMERGENCY TURN, execute or update `/tmp/_vanguard/generate_deliverables.py` "
+    "(or `/tmp/_vanguard/build_deliverables.py`) using your LATEST solved data in `/tmp/_vanguard/` — if you "
+    "call `write_file`/`edit_file` on your generator script, IMMEDIATELY run it via `bash` in the SAME or next "
+    "turn (NEVER exit after writing a generator script without executing it!) to build deliverables into "
+    "`/tmp/_vanguard/_staging/` FIRST; ONLY overwrite `output/` if the staged "
+    "package passes 0 clashes / 0 EXPRESS errors / `min_margin >= 0` / complete `constraint_register` rows "
+    "(NEVER clobber a clean 0-clash v3 in `output/` with an unverified v4 that introduces new clashes!).\n"
+    "4. Ensure any narrative report / Basis of Design / memo inside `output/` (or `submission.zip`) contains "
+    "explicit governing code clauses, superseded-document exclusions, design trade-off rationale, and final verified numbers.\n"
+    "5. If your packager raises any Python traceback, fix that traceback immediately on the next emergency "
+    "turn until `output/` is verified updated on disk, execute any pending World MCP mutations (`mcp_call`), "
+    "update `/tmp/_vanguard/requirements_register.json`, and call `commit_final_summary` immediately."
 )
 
 
@@ -282,35 +293,66 @@ def build_initial_user_message(
     workdir: str,
     time_limit_sec: float | None,
     mcp_directory_summary: str = "",
+    *,
+    env_snapshot: str = "",
+    project_anchor: str = "",
 ) -> str:
     """Build ``messages[1]`` cleanly while keeping ``STATIC_SYSTEM_PROMPT`` untouched."""
     clean_workdir = (workdir or "/workspace").strip() or "/workspace"
+    clean_anchor = (project_anchor or "").strip()
     clean_instruction = (instruction or "").strip()
     clean_mcp = (mcp_directory_summary or "").strip()
+    clean_env = (env_snapshot or "").strip()
+
+    anchor_line = (
+        f"project_anchor_directory: {clean_anchor} "
+        "(relative bash commands and read_file/write_file/edit_file paths auto-resolve here)\n"
+        if clean_anchor and clean_anchor != clean_workdir
+        else ""
+    )
 
     sections: list[str] = [
         "<task_environment>\n"
         f"working_directory: {clean_workdir}\n"
+        f"{anchor_line}"
         f"time_limit: {_format_time_budget(time_limit_sec)}\n"
         "scratch_directory: /tmp/_vanguard\n"
-        "preinstalled_pe_helper: /tmp/_vanguard/eng_toolkit.py "
-        "(import via `import sys; sys.path.insert(0, '/tmp/_vanguard'); import eng_toolkit` "
-        "for IFC4 builders `create_ifc4_project_skeleton` / `add_ifc_extruded_box` / `verify_boxes_setbacks_and_clashes`, "
-        "unit-checked conversions, NIST 135 UPV/UPV* LCC, 3-phase/1-phase cumulative AC voltage drop & "
-        "`enforce_lv_schedule_g1_compliance`, discrete MILP catalog optimizer `solve_discrete_catalog_milp`, "
-        "sparse FEA `solve_sparse_or_dense_linear`, diaphragm equilibrium `verify_diaphragm_equilibrium_and_load_factors`, "
-        "FDS D*/dx, cooling-tower/pipe hydraulics, Terzaghi 1D NC/OC settlement, `inspect_tabular_schemas`, "
-        "soffice .xlsx recalc, and dual-path sync)\n"
+        "preinstalled_pe_helper: /tmp/_vanguard/eng_toolkit.py, /tmp/_vanguard/eng_standards_50.py, /tmp/_vanguard/ooxml_verifier.py, /tmp/_vanguard/drawing_tiler.py "
+        "(import via `import sys; sys.path.insert(0, '/tmp/_vanguard'); import eng_toolkit, eng_standards_50, ooxml_verifier, drawing_tiler` "
+        "for all 50 US PE reference tables & 29 deterministic code verifiers in `eng_standards_50`, "
+        "IFC4 builders `create_ifc4_project_skeleton` / `add_ifc_extruded_box` / `verify_boxes_setbacks_and_clashes`, "
+        "unit-checked conversions, NIST 135 UPV/UPV* LCC & Fisher/salvage helpers, NEC 310.15/110.14(C) MILP `optimize_nec_circuit_schedule_milp` "
+        "& `enforce_lv_schedule_g1_compliance`, IEEE 1547-2018 `verify_ieee1547_interconnection_matrix`, IES LM-63 `parse_ies_lm63_photometry`, "
+        "discrete MILP `solve_discrete_catalog_milp`, sparse FEA `solve_sparse_or_dense_linear`, diaphragm equilibrium "
+        "`verify_diaphragm_equilibrium_and_load_factors`, AISC bolt/splice checks, ASME B36.10M pipe ID & `stage_parallel_flushing_zones`, "
+        "FDS D*/dx & `verify_fds_mesh_and_cfl`, Terzaghi settlement & `verify_shoring_wall_stability`, ASTM D1557 `verify_compaction_lots`, "
+        "pure-Python `.xlsx` `<f>`+`<v>` evaluator `ooxml_verifier.evaluate_and_inject_xlsx_file`, streaming `5x4` `36mm`-overlap drawing tiler "
+        "`drawing_tiler.render_pdf_page_tiles_streaming`, and `mcp_call(tool='__batch__', arguments={'calls': [...]})`)\n"
         "required_tracking_files:\n"
         "  - /tmp/_vanguard/corpus_triage.json (Stage 1 revision & distractor triage)\n"
         "  - /tmp/_vanguard/requirements_register.json (Stage 2 Default-FAIL contract)\n"
         "pacing_plan: Turns 1-3 = Single-script batch digest into /tmp/_vanguard/extracted/ + "
-        "triage & register JSONs -> Turns 4-14 = Write parameterized /tmp/_vanguard/generate_deliverables.py "
-        "& output COMPLETE v1 deliverables to output/ -> Remaining turns = Solve all hard constraints (G=1) "
-        "& MILP/FEA optimization (O'->1), IMMEDIATELY re-running generate_deliverables.py after each "
-        "improvement (v2 -> v3) so output/ stays synced (<=3 preview PNG reads max), then run `run_deliverable_audit`.\n"
+        "programmatically parse key design parameters/schedules into compact /tmp/_vanguard/design_state.json "
+        "(NEVER page huge extracted/*.txt dumps repeatedly via read_file — query exact clauses via concise python3!) "
+        "+ triage & register JSONs -> Turns 4-16 = Compile a COMPLETE `constraint_register` covering EVERY "
+        "governing spec, addendum, memo/correspondence, utility/water/soil/climate criterion, and equipment schedule "
+        "(target 25-45+ atomic rows, 0 superseded sources — Gate 1 REJECTS <8-row stub registers to prevent 'register forfeit'!), "
+        "then write parameterized /tmp/_vanguard/generate_deliverables.py driven by design_state.json & output COMPLETE "
+        "all-row v1 deliverables to output/ -> Remaining turns = Solve all hard constraints (G=1) & MILP/FEA optimization "
+        "(O'->1) with Python assertions for EVERY operational limit (equipment arrival/lead times, daily & total resource/discharge "
+        "caps, equipment bypass/pressure limits, non-empty procurement/order arrays, exact numeric agreement across CSV/XLSX/JSON/MD, "
+        "and structured `##` report/MOP sections including safety/hazard communication), patching existing scripts surgically via "
+        "`edit_file` (NEVER rewrite 20KB+ scripts via bash heredoc!) and staging/verifying before overwriting output/ (v2 -> v3), "
+        "then run `run_deliverable_audit`.\n"
         "</task_environment>"
     ]
+
+    if clean_env:
+        sections.append(
+            "<environment_snapshot>\n"
+            f"{clean_env}\n"
+            "</environment_snapshot>"
+        )
 
     if clean_mcp:
         sections.append(

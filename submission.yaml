@@ -1,16 +1,16 @@
 name: ple-vanguard
-model_api: google-cloud/gemini-4-carbon
+model_api: google-cloud/gemini-4-neon
 install: >-
   uv venv --python 3.12 /opt/harness/venv
   && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
 serve: /opt/harness/venv/bin/python {src}/serve.py
 env:
-  MAX_OUTPUT_TOKENS: "65536"
-  COMPACT_AT_TOKENS: "68000"
+  MAX_OUTPUT_TOKENS: "auto"
+  COMPACT_AT_TOKENS: "165000"
   VERIFY_MAX_ROUNDS: "2"
-  MAX_AGENT_TURNS: "80"
+  MAX_AGENT_TURNS: "110"
   WRAP_UP_TOOL_TURNS: "10"
-  MAX_TASK_COST_USD: "10.00"
+  MAX_TASK_COST_USD: "12.00"
   ARGON_PRICING_TIER: "standard"
   FINISH_MARGIN_SEC: "240"
-  ADAPTIVE_EFFORT: "1"
+  ADAPTIVE_EFFORT: "0"

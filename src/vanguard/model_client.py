@@ -216,6 +216,7 @@ class ModelProfile:
 
     family: str
     default_effort: str | None = "high"
+    default_max_output_tokens: int = 32768
     allow_xhigh: bool = False
     strict_drop_params: bool = False
     supports_cache_control: bool = False
@@ -318,6 +319,7 @@ def detect_profile(model_name: str, model_api: str = "") -> ModelProfile:
         return ModelProfile(
             family="claude",
             default_effort="max",
+            default_max_output_tokens=32768,
             strict_drop_params=True,
             supports_cache_control=True,
             supports_vision=True,
@@ -337,6 +339,7 @@ def detect_profile(model_name: str, model_api: str = "") -> ModelProfile:
         return ModelProfile(
             family="gemma",
             default_effort=None,
+            default_max_output_tokens=8192,
             strict_drop_params=False,
             supports_cache_control=False,
             supports_vision=True,
@@ -344,9 +347,11 @@ def detect_profile(model_name: str, model_api: str = "") -> ModelProfile:
         )
     if any(tok in ident for tok in ("gemini", "neon", "carbon", "argon", "hydrogen")):
         is_neon = "neon" in ident
+        is_65k_out = any(tok in ident for tok in ("neon", "hydrogen", "flash"))
         return ModelProfile(
             family="gemini",
             default_effort="xhigh" if is_neon else "high",
+            default_max_output_tokens=65536 if is_65k_out else 32768,
             allow_xhigh=is_neon,
             strict_drop_params=False,
             supports_cache_control=False,
@@ -1251,11 +1256,17 @@ class ModelClient:
             max_retries=0,
         )
 
-        raw_max = (
-            max_output_tokens
-            if max_output_tokens is not None
-            else int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
-        )
+        if max_output_tokens is not None:
+            raw_max = int(max_output_tokens)
+        else:
+            env_max_raw = os.environ.get("MAX_OUTPUT_TOKENS", "auto").strip().lower()
+            if not env_max_raw or env_max_raw == "auto":
+                raw_max = int(self.profile.default_max_output_tokens)
+            else:
+                try:
+                    raw_max = int(env_max_raw)
+                except ValueError:
+                    raw_max = int(self.profile.default_max_output_tokens)
         self.output_ceiling: int = max(MIN_OUTPUT_TOKENS, int(raw_max))
         if self.profile.family == "gemma":
             self.output_ceiling = min(self.output_ceiling, 8192)
@@ -1654,6 +1665,33 @@ class ModelClient:
 
         return False
 
+    def _adapt_on_402(self, error_text: str) -> bool:
+        """Shrinks output token ceiling on HTTP 402 pre-hold / credit-limit errors."""
+        current = max(
+            int(self.last_requested_output or 0),
+            int(self.output_ceiling or 0),
+        )
+        if current <= MIN_OUTPUT_TOKENS:
+            return False
+
+        afford_match = re.search(
+            r"(?:only afford|up to|at most|reduce[^0-9]{0,24}(?:to|below)|limit(?:ed)? to)\s+(\d{3,6})",
+            error_text or "",
+            re.I,
+        )
+        new_cap: int | None = None
+        if afford_match:
+            stated_val = int(afford_match.group(1))
+            if stated_val < current:
+                new_cap = max(MIN_OUTPUT_TOKENS, int(stated_val * 0.90))
+        if new_cap is None:
+            new_cap = max(MIN_OUTPUT_TOKENS, current // 2)
+
+        if new_cap < current:
+            self.output_ceiling = new_cap
+            return True
+        return False
+
     async def complete(
         self,
         messages: list[dict[str, Any]],
@@ -1741,6 +1779,10 @@ class ModelClient:
             except openai.APIStatusError as exc:
                 if exc.status_code == 400:
                     if self._adapt_on_400(str(exc)):
+                        continue
+                    raise
+                if exc.status_code == 402:
+                    if self._adapt_on_402(str(exc)):
                         continue
                     raise
                 if not (

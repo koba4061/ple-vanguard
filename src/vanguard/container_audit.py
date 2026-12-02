@@ -835,12 +835,88 @@ def _audit_ifc_file(path: str, display_name: str | None = None) -> tuple[list[st
             cad_issues.append(r_msg)
             crit.append(r_msg)
 
+        try:
+            import ifcopenshell.validate as _ifc_validate  # type: ignore
+
+            _val_logger: Any
+            if hasattr(_ifc_validate, "json_logger"):
+                _val_logger = _ifc_validate.json_logger()
+            else:
+                import logging as _logging
+
+                class _ListLogHandler(_logging.Handler):
+                    def __init__(self) -> None:
+                        super().__init__()
+                        self.statements: list[dict[str, Any]] = []
+
+                    def emit(self, record: Any) -> None:
+                        self.statements.append(
+                            {
+                                "level": str(getattr(record, "levelname", "ERROR")),
+                                "message": self.format(record),
+                            }
+                        )
+
+                _val_logger = _logging.getLogger("vanguard.ifc_validate")
+                _val_logger.handlers.clear()
+                _val_logger.propagate = False
+                _val_logger.setLevel(_logging.WARNING)
+                _lh = _ListLogHandler()
+                _val_logger.addHandler(_lh)
+                _val_logger.statements = _lh.statements  # type: ignore[attr-defined]
+
+            try:
+                _ifc_validate.validate(ifc, _val_logger, express_rules=True)
+            except TypeError:
+                _ifc_validate.validate(ifc, _val_logger)
+
+            raw_stmts = list(getattr(_val_logger, "statements", []) or [])
+            val_errs: list[str] = []
+            val_warns: list[str] = []
+            for st in raw_stmts:
+                if isinstance(st, dict):
+                    lvl = str(st.get("level") or "ERROR").upper()
+                    msg_txt = str(st.get("message") or st.get("description") or st).strip()
+                    inst = st.get("instance")
+                    inst_tag = f" ({inst})" if inst else ""
+                    formatted = f"{msg_txt}{inst_tag}"
+                else:
+                    lvl = "ERROR"
+                    formatted = str(st).strip()
+                if not formatted:
+                    continue
+                if lvl in ("WARNING", "WARN", "INFO"):
+                    val_warns.append(formatted)
+                else:
+                    val_errs.append(formatted)
+            if val_errs:
+                preview = "; ".join(val_errs[:6])
+                extra = f" (+{len(val_errs) - 6} more)" if len(val_errs) > 6 else ""
+                v_msg = (
+                    f"IFC EXPRESS schema validation failed ({len(val_errs)} error(s)) in {label}: "
+                    f"{preview}{extra}"
+                )
+                cad_issues.append(v_msg)
+                crit.append(v_msg)
+            if val_warns:
+                w_preview = "; ".join(val_warns[:4])
+                warns.append(
+                    f"IFC EXPRESS validation noted {len(val_warns)} warning(s) in {label}: {w_preview}"
+                )
+        except ImportError:
+            pass
+        except Exception as val_exc:
+            warns.append(f"IFC EXPRESS validation skipped for {label}: {val_exc}")
+
         if products:
             try:
                 import ifcopenshell.geom  # type: ignore
 
                 settings = ifcopenshell.geom.settings()
-                settings.set(settings.USE_WORLD_COORDS, True)
+                try:
+                    settings.set("use-world-coords", True)
+                except Exception:
+                    settings.set(settings.USE_WORLD_COORDS, True)
                 tree = ifcopenshell.geom.tree()
                 iterator = ifcopenshell.geom.iterator(settings, ifc)
                 added = 0
@@ -850,10 +926,25 @@ def _audit_ifc_file(path: str, display_name: str | None = None) -> tuple[list[st
                         added += 1
                         if not iterator.next():
                             break
-                if added >= 2:
-                    flow_elems = ifc.by_type("IfcDistributionElement")
-                    bldg_elems = ifc.by_type("IfcBuildingElement")
-                    if flow_elems and bldg_elems and hasattr(tree, "clash_intersection_many"):
+                if added >= 2 and hasattr(tree, "clash_intersection_many"):
+                    flow_elems = list(ifc.by_type("IfcDistributionElement"))
+                    bldg_elems = list(ifc.by_type("IfcBuildingElement"))
+
+                    def _clash_pair_label(c_obj: Any) -> str:
+                        try:
+                            ea = getattr(c_obj, "a", None)
+                            eb = getattr(c_obj, "b", None)
+                            na = getattr(ea, "Name", None) or getattr(ea, "GlobalId", None) or str(ea)
+                            nb = getattr(eb, "Name", None) or getattr(eb, "GlobalId", None) or str(eb)
+                            if callable(getattr(ea, "get_argument", None)):
+                                na = ea.get_argument("Name") or na
+                            if callable(getattr(eb, "get_argument", None)):
+                                nb = eb.get_argument("Name") or nb
+                            return f"{na} x {nb}"
+                        except Exception:
+                            return str(c_obj)[:60]
+
+                    if flow_elems and bldg_elems:
                         clashes = tree.clash_intersection_many(
                             flow_elems,
                             bldg_elems,
@@ -861,14 +952,32 @@ def _audit_ifc_file(path: str, display_name: str | None = None) -> tuple[list[st
                             check_all=True,
                         )
                         if clashes:
+                            sample_pairs = ", ".join(_clash_pair_label(c) for c in list(clashes)[:5])
                             c_msg = (
-                                f"IFC geometric clash detected in {path}: "
-                                f"{len(clashes)} intersection(s) between MEP distribution and building elements."
+                                f"IFC geometric clash detected in {label}: "
+                                f"{len(clashes)} intersection(s) between MEP distribution and building elements "
+                                f"(sample: {sample_pairs})."
                             )
                             cad_issues.append(c_msg)
                             crit.append(c_msg)
+                    if len(flow_elems) >= 2:
+                        mep_clashes = tree.clash_intersection_many(
+                            flow_elems,
+                            flow_elems,
+                            tolerance=0.005,
+                            check_all=True,
+                        )
+                        if mep_clashes:
+                            sample_mep = ", ".join(_clash_pair_label(c) for c in list(mep_clashes)[:5])
+                            m_msg = (
+                                f"IFC MEP-to-MEP clash detected in {label}: "
+                                f"{len(mep_clashes)} intersection(s) among IfcDistributionElement pairs "
+                                f"(sample: {sample_mep}); verify unintended cross-service overlaps."
+                            )
+                            cad_issues.append(m_msg)
+                            warns.append(m_msg)
             except Exception as geom_exc:
-                warns.append(f"IFC geometry tree check skipped for {path}: {geom_exc}")
+                warns.append(f"IFC geometry tree check skipped for {label}: {geom_exc}")
     except Exception as exc:
         msg = f"IFC corrupt or failed to parse ({path}): {exc}"
         cad_issues.append(msg)
@@ -940,6 +1049,8 @@ def _audit_docx_file(path: str, recalc_dir: str, renders_dir: str, render_visual
             if "word/document.xml" not in zf.namelist():
                 crit.append(f"Invalid .docx file {path}: missing word/document.xml")
                 return crit, warns, pngs
+        docx_txt = _extract_docx_text_stdlib(path)
+        crit.extend(_scan_text_for_placeholders(docx_txt, path, check_mustache=True))
     except Exception as exc:
         crit.append(f"Corrupt or unreadable .docx file {path}: {exc}")
         return crit, warns, pngs
@@ -1125,7 +1236,329 @@ def _audit_template_member_parity(
     return crit, warns
 
 
-def _audit_zip_archive(path: str, recalc_dir: str) -> tuple[list[str], list[str], list[str], list[str]]:
+_CONSTRAINT_REG_FILENAME_RE = _re.compile(
+    r"(?:constraint|requirement|criteria|compliance|code)[_-]?register\.(?:csv|xlsx|json)$",
+    _re.IGNORECASE,
+)
+_REG_PLACEHOLDER_CELL_RE = _re.compile(
+    r"^(?:\[?\s*(?:tbd|todo|n/?a|pending|insert|placeholder|xxx|\?\?\?)\s*\]?)$",
+    _re.IGNORECASE,
+)
+
+
+def _load_superseded_basenames(scratch_root: str) -> set[str]:
+    """Load excluded superseded/distractor basenames from `<scratch_root>/corpus_triage.json`."""
+    triage_path = _os.path.join(scratch_root, "corpus_triage.json")
+    if not _os.path.isfile(triage_path):
+        return set()
+    try:
+        with open(triage_path, "r", encoding="utf-8-sig", errors="replace") as f:
+            data = _json.load(f)
+    except Exception:
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    raw_items = data.get("superseded_or_distractor_files")
+    if not isinstance(raw_items, list):
+        return set()
+    names: set[str] = set()
+    for item in raw_items:
+        cand = ""
+        if isinstance(item, str):
+            cand = item
+        elif isinstance(item, dict):
+            for k in ("file", "path", "filename", "name", "document"):
+                if isinstance(item.get(k), str) and item[k].strip():
+                    cand = item[k]
+                    break
+        if cand:
+            bname = _posixpath.basename(cand.replace("\\", "/").strip()).lower()
+            if len(bname) >= 6:
+                names.add(bname)
+    return names
+
+
+def _parse_register_rows_from_bytes(
+    ext: str, raw_bytes: bytes
+) -> tuple[list[str], list[list[str]]]:
+    """Parse `(headers, data_rows)` from a `.csv`, `.json`, or `.xlsx` register deliverable."""
+    if ext == ".csv":
+        txt = raw_bytes.decode("utf-8", errors="replace").lstrip("\ufeff")
+        raw_rows = [
+            [str(c or "").strip() for c in r]
+            for r in _csv.reader(_io.StringIO(txt))
+            if any(str(c or "").strip() for c in r)
+        ]
+        if not raw_rows:
+            return [], []
+        return raw_rows[0], raw_rows[1:]
+
+    if ext == ".json":
+        try:
+            obj = _json.loads(raw_bytes.decode("utf-8-sig", errors="replace"))
+        except Exception:
+            return [], []
+        rec_list: list[Any] = []
+        if isinstance(obj, list):
+            rec_list = obj
+        elif isinstance(obj, dict):
+            for k in ("rows", "constraints", "requirements", "items", "register"):
+                if isinstance(obj.get(k), list):
+                    rec_list = obj[k]
+                    break
+        dict_recs = [r for r in rec_list if isinstance(r, dict)]
+        if not dict_recs:
+            return [], []
+        hdrs: list[str] = []
+        for rec in dict_recs:
+            for k in rec.keys():
+                ks = str(k)
+                if ks not in hdrs:
+                    hdrs.append(ks)
+        rows_out = [[str(rec.get(h, "") or "").strip() for h in hdrs] for rec in dict_recs]
+        return hdrs, rows_out
+
+    if ext == ".xlsx":
+        try:
+            import openpyxl  # type: ignore
+
+            wb = openpyxl.load_workbook(_io.BytesIO(raw_bytes), data_only=True)
+            try:
+                chosen = wb.sheetnames[0]
+                for sn in wb.sheetnames:
+                    if any(tok in sn.lower() for tok in ("register", "constraint", "criteria", "requirement")):
+                        chosen = sn
+                        break
+                ws = wb[chosen]
+                all_r: list[list[str]] = []
+                for row in ws.iter_rows(values_only=True):
+                    vals = [("" if v is None else str(v).strip()) for v in row]
+                    if any(vals):
+                        all_r.append(vals)
+                if not all_r:
+                    return [], []
+                hdr_idx = 0
+                if (
+                    len(all_r) >= 2
+                    and sum(1 for c in all_r[0] if c) <= 1
+                    and sum(1 for c in all_r[1] if c) >= 3
+                ):
+                    hdr_idx = 1
+                return all_r[hdr_idx], all_r[hdr_idx + 1 :]
+            finally:
+                wb.close()
+        except Exception:
+            # Pure-stdlib OOXML fallback: count populated `<row>` elements in first sheet
+            try:
+                with _zipfile.ZipFile(_io.BytesIO(raw_bytes), "r") as zf:
+                    sh_members = sorted(
+                        n for n in zf.namelist() if n.startswith("xl/worksheets/") and n.endswith(".xml")
+                    )
+                    if not sh_members:
+                        return [], []
+                    shared: list[str] = []
+                    if "xl/sharedStrings.xml" in zf.namelist():
+                        ss_r = _ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                        for si in ss_r.iter():
+                            if _xml_local_name(si.tag) == "si":
+                                shared.append(
+                                    "".join(
+                                        t.text or ""
+                                        for t in si.iter()
+                                        if _xml_local_name(t.tag) == "t"
+                                    )
+                                )
+                    ws_r = _ET.fromstring(zf.read(sh_members[0]))
+                    all_r2: list[list[str]] = []
+                    for row_el in ws_r.iter():
+                        if _xml_local_name(row_el.tag) != "row":
+                            continue
+                        rvals: list[str] = []
+                        for c_el in row_el:
+                            if _xml_local_name(c_el.tag) != "c":
+                                continue
+                            ct = c_el.attrib.get("t", "")
+                            v_txt = ""
+                            for ch in c_el:
+                                ln = _xml_local_name(ch.tag)
+                                if ln == "v" and ch.text:
+                                    v_txt = ch.text
+                                elif ln == "is":
+                                    v_txt = "".join(
+                                        t.text or "" for t in ch.iter() if _xml_local_name(t.tag) == "t"
+                                    )
+                            if ct == "s" and v_txt.isdigit() and int(v_txt) < len(shared):
+                                v_txt = shared[int(v_txt)]
+                            rvals.append(v_txt.strip())
+                        if any(rvals):
+                            all_r2.append(rvals)
+                    if not all_r2:
+                        return [], []
+                    return all_r2[0], all_r2[1:]
+            except Exception:
+                return [], []
+    return [], []
+
+
+def _audit_constraint_register_deliverable(
+    display_name: str,
+    bname: str,
+    ext: str,
+    raw_bytes: bytes,
+    superseded_basenames: set[str],
+) -> tuple[list[str], list[str]]:
+    """Deterministic Gate 1 anti-'register forfeit' audit for constraint/criteria registers."""
+    if not _CONSTRAINT_REG_FILENAME_RE.search(bname):
+        return [], []
+    crit: list[str] = []
+    warns: list[str] = []
+
+    headers, data_rows = _parse_register_rows_from_bytes(ext, raw_bytes)
+    n_rows = len(data_rows)
+    if n_rows < 8:
+        crit.append(
+            f"Stub/incomplete constraint register {display_name} has only {n_rows} data row(s) "
+            "(< 8 minimum): a sparse constraint register causes 'register forfeit' across ALL "
+            "omitted engineering families! Extract EVERY governing numeric constraint (1 atomic "
+            "requirement per row with authoritative governing document, exact section/clause, "
+            "numeric limit, unit, and HARD/SOFT classification; target 20-45+ atomic rows across "
+            "all governing project specs/addenda/memos/criteria, excluding superseded files)."
+        )
+    elif n_rows < 20:
+        warns.append(
+            f"Constraint register {display_name} has {n_rows} data row(s) (< 20 target): verify zero governing "
+            "specs, addenda, correspondence memos, site instructions, SDS/safety rules, utility/water/soil/climate "
+            "criteria, or equipment schedules were omitted (missing binding IDs trigger 'register forfeit' across downstream checks)."
+        )
+
+    if headers and data_rows:
+        hdr_low = [h.lower() for h in headers]
+
+        def _is_id_col(h_name: str) -> bool:
+            h_s = h_name.strip()
+            return h_s == "id" or h_s.endswith("_id") or h_s.endswith(" id") or h_s.endswith("-id")
+
+        source_cols = [
+            i
+            for i, h in enumerate(hdr_low)
+            if not _is_id_col(h)
+            and any(k in h for k in ("source", "document", "doc", "reference", "authority", "basis"))
+        ]
+        req_cols = [
+            i
+            for i, h in enumerate(hdr_low)
+            if not _is_id_col(h)
+            and any(k in h for k in ("requirement", "constraint", "description", "criterion", "rule", "parameter"))
+        ]
+        bad_blank_rows: list[int] = []
+        superseded_hits: list[str] = []
+
+        for r_idx, row in enumerate(data_rows, start=2):
+            for col_i in source_cols[:1] + req_cols[:1]:
+                cell = row[col_i] if col_i < len(row) else ""
+                if not cell or _REG_PLACEHOLDER_CELL_RE.match(cell):
+                    bad_blank_rows.append(r_idx)
+                    break
+            if superseded_basenames:
+                check_cols = source_cols if source_cols else list(range(len(row)))
+                row_text = " ".join(row[i] for i in check_cols if i < len(row))
+                row_low = row_text.lower()
+                if "superseded" not in row_low and "excluded" not in row_low:
+                    for sup in superseded_basenames:
+                        if sup in row_low:
+                            superseded_hits.append(f"Row {r_idx} ({sup})")
+                            break
+
+        if bad_blank_rows:
+            sample_r = ", ".join(str(x) for x in bad_blank_rows[:8])
+            more_r = f" (+{len(bad_blank_rows) - 8} more)" if len(bad_blank_rows) > 8 else ""
+            crit.append(
+                f"Constraint register {display_name} has blank/placeholder source or requirement "
+                f"field(s) at row(s) {sample_r}{more_r}: populate exact governing document & atomic requirement."
+            )
+        if superseded_hits:
+            crit.append(
+                f"Constraint register {display_name} cites excluded superseded/distractor file(s) "
+                f"as governing authority: {', '.join(superseded_hits[:6])}. Remove superseded citations "
+                "(citing superseded/non-BOD files destroys register precision)."
+            )
+
+    return crit, warns
+
+
+_NARRATIVE_REPORT_FILENAME_RE = _re.compile(
+    r"(?:basis|report|memo|narrative|rationale|design[_-]?note|validation|summary|mop|procedure|plan|spec|protocol|manual|letter|response)",
+    _re.IGNORECASE,
+)
+
+_JSON_NONEMPTY_LIST_KEY_RE = _re.compile(
+    r"(?:order|activit|schedule|circuit|zone|stage|equipment|chemical|deliverable|record|item|step|line|row|material|pump|skid)",
+    _re.IGNORECASE,
+)
+
+
+def _audit_narrative_report_text(
+    label: str,
+    basename: str,
+    text: str,
+    min_chars: int = 1200,
+) -> list[str]:
+    """Warn if a narrative Basis-of-Design / MOP / memo / report deliverable is overly brief or lacks headings."""
+    if not _NARRATIVE_REPORT_FILENAME_RE.search(basename or ""):
+        return []
+    out: list[str] = []
+    compact_len = len(_re.sub(r"\s+", " ", text or "").strip())
+    if compact_len < min_chars:
+        out.append(
+            f"[REPORT_THIN] Narrative/Procedure/Basis-of-Design deliverable {label} is very brief "
+            f"({compact_len} chars < {min_chars}): expand with explicit governing code clauses, "
+            "superseded-document exclusions, design trade-off rationale, safety/hazard sections (where applicable), "
+            "and final verified numerical summaries so rubric/judge criteria have direct citable evidence."
+        )
+    if (basename or "").lower().endswith(".md"):
+        headings = _re.findall(r"(?m)^\s*#{1,3}\s+\S+", text or "")
+        if len(headings) < 2:
+            out.append(
+                f"[REPORT_THIN] Markdown deliverable {label} has fewer than 2 section headings "
+                f"(found {len(headings)}): organize into clear `##` engineering sections (Basis/Criteria, "
+                "Methodology/Calculations, Safety/Compliance, Verified Results)."
+            )
+    return out
+
+
+def _audit_json_deliverable_completeness(
+    label: str,
+    basename: str,
+    raw_bytes: bytes,
+) -> list[str]:
+    """Warn if a deliverable JSON file leaves key operational/procurement arrays empty (`[]`)."""
+    low_b = (basename or "").lower()
+    if low_b in {"requirements_register.json", "corpus_triage.json", "manifest.json", "design_state.json"}:
+        return []
+    try:
+        obj = _json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+    if not isinstance(obj, dict):
+        return []
+    empty_keys: list[str] = []
+    for k, v in obj.items():
+        if isinstance(v, list) and len(v) == 0 and _JSON_NONEMPTY_LIST_KEY_RE.search(str(k)):
+            empty_keys.append(str(k))
+    if empty_keys:
+        return [
+            f"[JSON_EMPTY_FIELD] Deliverable JSON {label} has empty required-looking array field(s): "
+            f"{', '.join(empty_keys[:6])}. Verify procurement/order/schedule/activity arrays are populated "
+            "consistent with your engineering calculations and never left as `[]` stubs."
+        ]
+    return []
+
+
+def _audit_zip_archive(
+    path: str,
+    recalc_dir: str,
+    superseded_basenames: set[str] | None = None,
+) -> tuple[list[str], list[str], list[str], list[str]]:
     """Verify .zip archive integrity, list members, and inspect embedded .xlsx/.odt/collisions."""
     crit: list[str] = []
     warns: list[str] = []
@@ -1186,14 +1619,24 @@ def _audit_zip_archive(path: str, recalc_dir: str) -> tuple[list[str], list[str]
                         )
                         continue
                     if ext in {".json", ".csv", ".xlsx"} and info.file_size <= 25 * 1024 * 1024:
+                        raw_m_bytes = zf.read(m)
                         t_crit, t_warn = _audit_template_member_parity(
-                            tpl_dir, path, m, zf.read(m)
+                            tpl_dir, path, m, raw_m_bytes
                         )
                         crit.extend(t_crit)
                         warns.extend(t_warn)
-                    if ext in {".md", ".txt"} and info.file_size < 300:
+                        r_crit, r_warn = _audit_constraint_register_deliverable(
+                            f"{path}::{m}",
+                            _posixpath.basename(norm_m),
+                            ext,
+                            raw_m_bytes,
+                            superseded_basenames or set(),
+                        )
+                        crit.extend(r_crit)
+                        warns.extend(r_warn)
+                    if ext in {".md", ".txt"} and info.file_size <= 5 * 1024 * 1024:
                         txt_m = zf.read(m).decode("utf-8", errors="replace")
-                        if _re.search(
+                        if info.file_size < 300 and _re.search(
                             r"\b(?:initial\s+draft|placeholder|todo\b|tbd\b|wip\b|stub\b)",
                             txt_m,
                             _re.I,
@@ -1202,6 +1645,14 @@ def _audit_zip_archive(path: str, recalc_dir: str) -> tuple[list[str], list[str]
                                 f"Placeholder v1 draft stub inside .zip {path}::{m} ({info.file_size} B): "
                                 "replace 'Initial Draft'/placeholder stub with complete engineering calculations & citations."
                             )
+                        crit.extend(_scan_text_for_placeholders(txt_m, f"{path}::{m}", check_mustache=True))
+                        warns.extend(_audit_narrative_report_text(f"{path}::{m}", _posixpath.basename(norm_m), txt_m))
+                    elif ext == ".json" and info.file_size <= 5 * 1024 * 1024:
+                        warns.extend(
+                            _audit_json_deliverable_completeness(
+                                f"{path}::{m}", _posixpath.basename(norm_m), zf.read(m)
+                            )
+                        )
                     elif ext == ".pdf" and info.file_size <= 50 * 1024 * 1024:
                         with zf.open(m, "r") as pdf_fh:
                             pdf_head = pdf_fh.read(1024)
@@ -1211,11 +1662,21 @@ def _audit_zip_archive(path: str, recalc_dir: str) -> tuple[list[str], list[str]
                             )
                     elif ext == ".docx" and info.file_size <= 25 * 1024 * 1024:
                         try:
-                            with _zipfile.ZipFile(_io.BytesIO(zf.read(m)), "r") as dzf:
+                            raw_docx_m = zf.read(m)
+                            with _zipfile.ZipFile(_io.BytesIO(raw_docx_m), "r") as dzf:
                                 if "word/document.xml" not in dzf.namelist():
                                     crit.append(
                                         f"Invalid .docx inside .zip {path}::{m}: missing word/document.xml."
                                     )
+                            docx_txt_m = _extract_docx_text_stdlib(raw_docx_m)
+                            crit.extend(
+                                _scan_text_for_placeholders(
+                                    docx_txt_m,
+                                    f"{path}::{m}",
+                                    check_mustache=True,
+                                )
+                            )
+                            warns.extend(_audit_narrative_report_text(f"{path}::{m}", _posixpath.basename(norm_m), docx_txt_m))
                         except Exception as docx_exc:
                             crit.append(
                                 f"Corrupt .docx inside .zip {path}::{m}: {docx_exc}"
@@ -1528,8 +1989,115 @@ def _is_requirement_passed(item: dict[str, Any]) -> bool:
     return False
 
 
+_PLACEHOLDER_TOKEN_RE = _re.compile(
+    r"(?:\[\s*(?:TBD|TODO|INSERT\b|PLACEHOLDER|FILL\s+IN)[^\]]*\]"
+    r"|Traceback \(most recent call last\):)",
+    _re.IGNORECASE,
+)
+_MUSTACHE_PLACEHOLDER_RE = _re.compile(r"\{\{\s*[A-Za-z_][A-Za-z0-9_.]*\s*\}\}")
+
+
+def _scan_text_for_placeholders(text: str, label: str, *, check_mustache: bool = True) -> list[str]:
+    """Flag unresolved `[TBD]`/`[TODO]`/`[INSERT...]`/`{{var}}` or leaked Python tracebacks."""
+    errs: list[str] = []
+    m = _PLACEHOLDER_TOKEN_RE.search(text or "")
+    if m:
+        snippet = m.group(0)[:60]
+        errs.append(
+            f"Unresolved placeholder or traceback in deliverable {label}: found {snippet!r} "
+            "(replace all placeholders/tracebacks with verified engineering content)."
+        )
+    if check_mustache:
+        mm = _MUSTACHE_PLACEHOLDER_RE.search(text or "")
+        if mm:
+            errs.append(
+                f"Unrendered template variable in deliverable {label}: found {mm.group(0)!r}."
+            )
+    return errs
+
+
+def _extract_docx_text_stdlib(docx_source: str | bytes) -> str:
+    """Extract paragraph/table/header/footer text from `.docx` XML via stdlib."""
+    target: str | _io.BytesIO = (
+        _io.BytesIO(docx_source) if isinstance(docx_source, bytes) else docx_source
+    )
+    chunks: list[str] = []
+    with _zipfile.ZipFile(target, "r") as zf:
+        for m in zf.namelist():
+            if m.startswith("word/") and m.endswith(".xml") and (
+                "document" in m or "header" in m or "footer" in m
+            ):
+                root = _ET.fromstring(zf.read(m))
+                for el in root.iter():
+                    if _xml_local_name(el.tag) == "t" and el.text:
+                        chunks.append(el.text)
+    return " ".join(chunks)
+
+
+def _evaluate_numeric_requirement_claim(item: dict[str, Any], req_id: str, desc: str) -> str | None:
+    """Deterministic Anti-Goodhart inequality & file-existence check on `passed=true` register entries."""
+    v_file = item.get("verified_file")
+    if isinstance(v_file, str) and v_file.strip():
+        vf = v_file.strip()
+        if _os.path.isabs(vf):
+            if not _os.path.exists(vf):
+                return (
+                    f"Anti-Goodhart Evidence Ledger REJECTED {req_id}: marked passed=true, "
+                    f"but verified_file {vf!r} does not exist on disk."
+                )
+            if _os.path.isfile(vf) and _os.path.getsize(vf) == 0:
+                return (
+                    f"Anti-Goodhart Evidence Ledger REJECTED {req_id}: marked passed=true, "
+                    f"but verified_file {vf!r} is 0 bytes."
+                )
+
+    raw_margin = item.get("margin")
+    if isinstance(raw_margin, (int, float)) and not isinstance(raw_margin, bool):
+        m_val = float(raw_margin)
+        if not _math.isfinite(m_val) or m_val < -1e-9:
+            return (
+                f"Anti-Goodhart Evidence Ledger REJECTED {req_id}: marked passed=true, "
+                f"but margin={raw_margin!r} < 0 ({desc[:80]})."
+            )
+
+    comp_raw = item.get("computed_value", item.get("actual_value"))
+    lim_raw = item.get("limit_value", item.get("threshold"))
+    op_raw = str(item.get("op") or item.get("operator") or "").strip()
+    if comp_raw is not None and lim_raw is not None and op_raw in {"<=", "<", ">=", ">", "==", "="}:
+        try:
+            cv = float(comp_raw)
+            lv = float(lim_raw)
+        except (TypeError, ValueError):
+            return (
+                f"Anti-Goodhart Evidence Ledger REJECTED {req_id}: non-numeric "
+                f"computed_value={comp_raw!r} / limit_value={lim_raw!r}."
+            )
+        if not (_math.isfinite(cv) and _math.isfinite(lv)):
+            return (
+                f"Anti-Goodhart Evidence Ledger REJECTED {req_id}: NaN/Inf in "
+                f"computed_value={cv!r} / limit_value={lv!r}."
+            )
+        tol = 1e-9 * max(1.0, abs(lv))
+        if op_raw == "<=":
+            holds = cv <= lv + tol
+        elif op_raw == "<":
+            holds = cv < lv + tol
+        elif op_raw == ">=":
+            holds = cv >= lv - tol
+        elif op_raw == ">":
+            holds = cv > lv - tol
+        else:
+            holds = abs(cv - lv) <= 1e-6 * max(1.0, abs(lv))
+        if not holds:
+            return (
+                f"Anti-Goodhart Evidence Ledger REJECTED {req_id}: marked passed=true, "
+                f"but computed_value={cv} violates {op_raw} {lv} ({desc[:80]})."
+            )
+    return None
+
+
 def _audit_requirements_register(reg_path: str | None) -> tuple[dict[str, Any], list[str], list[str]]:
-    """Inspect requirements_register.json if present and flag any passed=false item."""
+    """Inspect requirements_register.json if present, flag passed=false items, and verify numeric claims."""
     crit: list[str] = []
     warns: list[str] = []
     if not reg_path or not _os.path.isfile(reg_path):
@@ -1547,14 +2115,21 @@ def _audit_requirements_register(reg_path: str | None) -> tuple[dict[str, Any], 
     total = len(items)
     passed_count = 0
     unmet: list[dict[str, str]] = []
+    goodhart_rejections: list[str] = []
     for idx, item in enumerate(items):
         req_id = str(item.get("id") or item.get("name") or f"REQ-{idx + 1}")
         desc = str(item.get("description") or item.get("requirement") or item.get("check") or "").strip()
         if _is_requirement_passed(item):
-            passed_count += 1
+            gh_err = _evaluate_numeric_requirement_claim(item, req_id, desc)
+            if gh_err:
+                goodhart_rejections.append(gh_err)
+                unmet.append({"id": req_id, "description": gh_err[:200]})
+            else:
+                passed_count += 1
         else:
             unmet.append({"id": req_id, "description": desc[:200]})
 
+    crit.extend(goodhart_rejections)
     failed_count = len(unmet)
     summary: dict[str, Any] = {
         "present": True,
@@ -1563,6 +2138,7 @@ def _audit_requirements_register(reg_path: str | None) -> tuple[dict[str, Any], 
         "total": total,
         "passed": passed_count,
         "failed": failed_count,
+        "goodhart_rejected": len(goodhart_rejections),
         "unmet": unmet[:50],
     }
 
@@ -1575,8 +2151,8 @@ def _audit_requirements_register(reg_path: str | None) -> tuple[dict[str, Any], 
         )
         more = f" (+{failed_count - 8} more)" if failed_count > 8 else ""
         crit.append(
-            f"Requirements Register gate FAILED: {failed_count}/{total} requirement(s) still marked "
-            f"passed=false in {reg_path}: {preview}{more}"
+            f"Requirements Register gate FAILED: {failed_count}/{total} requirement(s) unmet or rejected "
+            f"in {reg_path}: {preview}{more}"
         )
     return summary, crit, warns
 
@@ -1617,6 +2193,7 @@ def _run_audit_engine(
     render_visuals: bool = True,
     requirements_register_path: str | None = None,
     use_container_default_register: bool = False,
+    quarantine_clutter: bool = False,
 ) -> dict[str, Any]:
     if use_container_default_register:
         for _venv_root in ("/app/.venv", "/app/tools/.venv", "/opt/venv", "/root/.venv"):
@@ -1635,6 +2212,7 @@ def _run_audit_engine(
 
     renders_dir = _os.path.join(scratch_root, "renders")
     recalc_dir = _os.path.join(scratch_root, "recalc")
+    superseded_basenames = _load_superseded_basenames(scratch_root)
     _os.makedirs(scratch_root, exist_ok=True)
     scratch_norm = _norm_slash(_os.path.abspath(scratch_root))
 
@@ -1679,6 +2257,9 @@ def _run_audit_engine(
             kept_dirs: list[str] = []
             for dname in dirnames:
                 full_d = _os.path.join(current_root, dname)
+                norm_full_d = _norm_slash(_os.path.abspath(full_d))
+                if norm_full_d in ("/tests", "/grader", "/verifier", "/evaluation"):
+                    continue
                 if _os.path.islink(full_d):
                     critical_errors.append(
                         f"Symlink directory rejected in workspace/output: {full_d}"
@@ -1787,7 +2368,9 @@ def _run_audit_engine(
 
                 if size_bytes > 0 and size_bytes <= _MAX_SINGLE_FILE_BYTES:
                     if ext == ".zip":
-                        z_crit, z_warn, z_xlsx, z_members = _audit_zip_archive(full_f, recalc_dir)
+                        z_crit, z_warn, z_xlsx, z_members = _audit_zip_archive(
+                            full_f, recalc_dir, superseded_basenames=superseded_basenames
+                        )
                         file_record["zip_members"] = z_members
                         critical_errors.extend(z_crit)
                         warnings.extend(z_warn)
@@ -1797,6 +2380,26 @@ def _run_audit_engine(
                         critical_errors.extend(x_crit)
                         warnings.extend(x_warn)
                         xlsx_issues.extend(x_issues)
+                        if _CONSTRAINT_REG_FILENAME_RE.search(fname) and size_bytes <= 25 * 1024 * 1024:
+                            try:
+                                with open(full_f, "rb") as _rf:
+                                    _rc, _rw = _audit_constraint_register_deliverable(
+                                        full_f, fname, ext, _rf.read(), superseded_basenames
+                                    )
+                                critical_errors.extend(_rc)
+                                warnings.extend(_rw)
+                            except OSError:
+                                pass
+                    elif ext in {".csv", ".json"} and _CONSTRAINT_REG_FILENAME_RE.search(fname) and size_bytes <= 25 * 1024 * 1024:
+                        try:
+                            with open(full_f, "rb") as _rf:
+                                _rc, _rw = _audit_constraint_register_deliverable(
+                                    full_f, fname, ext, _rf.read(), superseded_basenames
+                                )
+                            critical_errors.extend(_rc)
+                            warnings.extend(_rw)
+                        except OSError:
+                            pass
                     elif ext == ".dxf":
                         d_crit, d_warn, d_cad, d_pngs = _audit_dxf_file(
                             full_f, renders_dir, render_visuals
@@ -1818,6 +2421,18 @@ def _run_audit_engine(
                             critical_errors.extend(p_crit)
                             warnings.extend(p_warn)
                             rendered_pngs.extend(p_pngs)
+                        else:
+                            try:
+                                with open(full_f, "rb") as _pf:
+                                    _phead = _pf.read(1024)
+                                if b"%PDF-" not in _phead:
+                                    critical_errors.append(
+                                        f"Corrupt PDF file {full_f}: missing %PDF- header."
+                                    )
+                            except OSError as _pexc:
+                                critical_errors.append(
+                                    f"Unreadable PDF file {full_f}: {_pexc}"
+                                )
                     elif ext == ".docx":
                         w_crit, w_warn, w_pngs = _audit_docx_file(
                             full_f, recalc_dir, renders_dir, render_visuals
@@ -1827,8 +2442,62 @@ def _run_audit_engine(
                         rendered_pngs.extend(w_pngs)
                     elif ext == ".py":
                         critical_errors.extend(_audit_python_file(full_f))
+                    elif ext in {".md", ".txt"} and size_bytes <= 5 * 1024 * 1024:
+                        try:
+                            with open(full_f, "r", encoding="utf-8", errors="replace") as tf:
+                                md_txt = tf.read()
+                            critical_errors.extend(
+                                _scan_text_for_placeholders(md_txt, full_f, check_mustache=True)
+                            )
+                            warnings.extend(
+                                _audit_narrative_report_text(full_f, _os.path.basename(full_f), md_txt)
+                            )
+                        except OSError:
+                            pass
+                    elif ext == ".json" and size_bytes <= 5 * 1024 * 1024:
+                        try:
+                            with open(full_f, "rb") as jf:
+                                warnings.extend(
+                                    _audit_json_deliverable_completeness(
+                                        full_f, _os.path.basename(full_f), jf.read()
+                                    )
+                                )
+                        except OSError:
+                            pass
 
                 files_meta.append(file_record)
+
+    # Archipelago Baseline Input-File Deletion Protection:
+    # Flag if any pre-existing baseline file outside `output/` under an audited root was deleted!
+    if baseline_snapshot:
+        audited_roots = [
+            _norm_slash(_os.path.abspath(rt))
+            for rt in paths
+            if rt and _os.path.isdir(rt)
+        ]
+        deleted_baseline: list[str] = []
+        for entry in baseline_snapshot:
+            raw_bp = entry.split("|", 1)[0].strip() if "|" in entry else entry.strip()
+            if not raw_bp:
+                continue
+            norm_bp = _norm_slash(_os.path.abspath(raw_bp))
+            bname_bp = _posixpath.basename(norm_bp)
+            if bname_bp in _BENIGN_ZERO_BYTE_NAMES:
+                continue
+            if _re.search(r"(?:^|/)(?:output|submission|deliverables)(?:/|$)", norm_bp, _re.IGNORECASE):
+                continue
+            under_audited = any(
+                norm_bp == ar or norm_bp.startswith(ar + "/") for ar in audited_roots
+            )
+            if under_audited and not _os.path.exists(raw_bp) and not _os.path.exists(norm_bp):
+                deleted_baseline.append(raw_bp)
+        if deleted_baseline:
+            sample_del = ", ".join(deleted_baseline[:5])
+            more_del = f" (+{len(deleted_baseline) - 5} more)" if len(deleted_baseline) > 5 else ""
+            critical_errors.append(
+                f"Pre-existing baseline workspace file(s) deleted ({len(deleted_baseline)}): "
+                f"{sample_del}{more_del}. Never delete baseline workspace/input files."
+            )
 
     if total_deliverable_bytes > _MAX_TOTAL_TASK_BYTES:
         total_mib = total_deliverable_bytes / (1024 * 1024)
@@ -1859,19 +2528,75 @@ def _run_audit_engine(
                 for m in (sub_zips[0].get("zip_members") or [])
                 if m.rstrip("/")
             }
-            dup_loose = [
-                _os.path.basename(str(r["path"]))
+            dup_loose_recs = [
+                r
                 for r in recs
                 if _os.path.basename(str(r["path"])).lower() != "submission.zip"
                 and int(r.get("size_bytes", 0)) > 0
-                and _os.path.basename(str(r["path"])).lower() in zip_basenames
-            ]
-            if dup_loose:
-                warnings.append(
-                    f"Duplicate loose files in {parent_norm} alongside submission.zip "
-                    f"({', '.join(sorted(dup_loose)[:6])}): stage unzipped files in /tmp/_vanguard/ "
-                    "and remove loose duplicates from output/ if task.md expects only output/submission.zip."
+                and (
+                    _os.path.basename(str(r["path"])).lower() in zip_basenames
+                    or bool(_re.search(r"(?:_draft|_backup|_old|\.bak$|\.tmp$)", _os.path.basename(str(r["path"])), _re.I))
                 )
+            ]
+            if dup_loose_recs:
+                if quarantine_clutter and has_baseline:
+                    q_dir = _os.path.join(scratch_root, "quarantine")
+                    _os.makedirs(q_dir, exist_ok=True)
+                    moved_names: list[str] = []
+                    for r_dup in dup_loose_recs:
+                        dp_str = str(r_dup["path"])
+                        dp_norm = _norm_slash(_os.path.abspath(dp_str))
+                        if dp_norm in baseline_paths or _norm_slash(dp_str) in baseline_paths:
+                            continue
+                        try:
+                            q_dst = _os.path.join(q_dir, _os.path.basename(dp_str))
+                            _shutil.move(dp_str, q_dst)
+                            moved_names.append(_os.path.basename(dp_str))
+                            if r_dup in files_meta:
+                                files_meta.remove(r_dup)
+                        except OSError:
+                            pass
+                    if moved_names:
+                        warnings.append(
+                            f"Quarantined post-baseline loose staging clutter alongside submission.zip "
+                            f"to {q_dir}: {', '.join(sorted(moved_names)[:8])}"
+                        )
+                else:
+                    dup_loose = [_os.path.basename(str(r["path"])) for r in dup_loose_recs]
+                    warnings.append(
+                        f"Duplicate loose files in {parent_norm} alongside submission.zip "
+                        f"({', '.join(sorted(dup_loose)[:6])}): stage unzipped files in /tmp/_vanguard/ "
+                        "and remove loose duplicates from output/ if task.md expects only output/submission.zip."
+                    )
+
+    # Detect newer staged candidates left unpromoted in <scratch_root>/_staging
+    staging_dir = _os.path.join(scratch_root, "_staging")
+    if _os.path.isdir(staging_dir):
+        out_by_name: dict[str, list[dict[str, Any]]] = {}
+        for rec in files_meta:
+            bname = _os.path.basename(str(rec.get("path") or "")).lower()
+            if bname:
+                out_by_name.setdefault(bname, []).append(rec)
+        try:
+            for st_entry in sorted(_os.listdir(staging_dir)):
+                st_full = _os.path.join(staging_dir, st_entry)
+                if not _os.path.isfile(st_full):
+                    continue
+                st_stat = _os.stat(st_full)
+                if st_stat.st_size <= 0:
+                    continue
+                matched_outs = out_by_name.get(st_entry.lower()) or []
+                for out_rec in matched_outs:
+                    out_mtime_ns = int(out_rec.get("mtime_ns") or 0)
+                    if st_stat.st_mtime_ns > out_mtime_ns + 1_000_000_000:
+                        warnings.append(
+                            f"[STAGED_UNPROMOTED] Newer staged candidate `{st_full}` ({st_stat.st_size} B) "
+                            f"is newer than `{out_rec['path']}`: if the staged candidate passes validation "
+                            "(0 clashes / 0 EXPRESS errors), promote it to `output/` before finalizing!"
+                        )
+                        break
+        except OSError:
+            pass
 
     dual_alerts, dual_crit = _check_dual_paths(paths)
     critical_errors.extend(dual_crit)
@@ -1925,6 +2650,7 @@ def _cli_main() -> None:
         render_visuals=bool(cfg.get("render_visuals", True)),
         requirements_register_path=cfg.get("requirements_register_path"),
         use_container_default_register=True,
+        quarantine_clutter=bool(cfg.get("quarantine_clutter", False)),
     )
     _sys.stdout.write(_AUDIT_BEGIN_MARKER + "\\n")
     _sys.stdout.write(_json.dumps(result, ensure_ascii=False) + "\\n")
@@ -2042,6 +2768,35 @@ def _parse_audit_json_from_stdout(stdout: str) -> dict[str, Any] | None:
     return None
 
 
+_COMPACT_AUDIT_SCRIPT_CACHE: bytes | None = None
+
+
+def _get_compressed_audit_script_b64() -> str:
+    """Return base64(zlib(minified CONTAINER_AUDIT_SCRIPT)) well under 32 KiB CLI limits."""
+    global _COMPACT_AUDIT_SCRIPT_CACHE
+    if _COMPACT_AUDIT_SCRIPT_CACHE is None:
+        try:
+            tree = _ast.parse(CONTAINER_AUDIT_SCRIPT)
+            for node in _ast.walk(tree):
+                if isinstance(node, (_ast.Module, _ast.FunctionDef, _ast.AsyncFunctionDef, _ast.ClassDef)):
+                    if (
+                        node.body
+                        and isinstance(node.body[0], _ast.Expr)
+                        and isinstance(node.body[0].value, _ast.Constant)
+                        and isinstance(node.body[0].value.value, str)
+                    ):
+                        node.body = node.body[1:] or [_ast.Pass()]
+            compact_src = _ast.unparse(tree)
+            _ast.parse(compact_src)
+            src_bytes = compact_src.encode("utf-8")
+        except Exception:
+            src_bytes = CONTAINER_AUDIT_SCRIPT.encode("utf-8")
+        _COMPACT_AUDIT_SCRIPT_CACHE = base64.b64encode(
+            zlib.compress(src_bytes, level=9)
+        )
+    return _COMPACT_AUDIT_SCRIPT_CACHE.decode("ascii")
+
+
 async def run_container_audit(
     exec_fn: Callable[..., Any],
     workdir: str,
@@ -2052,12 +2807,13 @@ async def run_container_audit(
     extra_paths: list[str] | None = None,
     scratch_root: str = "/tmp/_vanguard",
     requirements_register_path: str | None = None,
+    quarantine_clutter: bool = False,
     timeout_sec: float = 90.0,
 ) -> AuditReport:
     """Deploy and execute ``CONTAINER_AUDIT_SCRIPT`` strictly inside ``/tmp/_vanguard/``.
 
     Accepts ``baseline_Snapshot`` (and alias ``baseline_snapshot``) for pre-existing
-    workspace snapshots and never modifies any deliverable directory.
+    workspace snapshots and never modifies any pre-existing baseline file.
     """
     effective_baseline = (
         baseline_Snapshot if baseline_Snapshot is not None else baseline_snapshot
@@ -2076,11 +2832,10 @@ async def run_container_audit(
         "baseline_snapshot": effective_baseline,
         "render_visuals": render_visuals,
         "requirements_register_path": requirements_register_path,
+        "quarantine_clutter": bool(quarantine_clutter),
     }
 
-    script_z_b64 = base64.b64encode(
-        zlib.compress(CONTAINER_AUDIT_SCRIPT.encode("utf-8"), level=9)
-    ).decode("ascii")
+    script_z_b64 = _get_compressed_audit_script_b64()
     cfg_z_b64 = base64.b64encode(
         zlib.compress(json.dumps(config_payload, ensure_ascii=False).encode("utf-8"), level=9)
     ).decode("ascii")

@@ -29,6 +29,8 @@ import math
 import os
 from pathlib import Path
 import posixpath
+import re
+import shlex
 import signal
 import sys
 import time
@@ -49,9 +51,9 @@ CANCEL_UNWIND_SEC = 7.5  # Safely below evaluator's 10.0s CANCEL_GRACE_SEC
 MAX_TOKEN_COUNT = (1 << 53) - 1
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MiB multimodal image cap
-BASH_OFFLOAD_CHARS = 35_000
-BASH_OFFLOAD_LINES = 1_500
-READ_MAX_CHARS = 35_000
+BASH_OFFLOAD_CHARS = 14_000
+BASH_OFFLOAD_LINES = 300
+READ_MAX_CHARS = 14_000
 
 HTTP_METHODS = ("GET", "POST", "DELETE", "PUT", "PATCH", "HEAD", "OPTIONS")
 
@@ -881,6 +883,170 @@ def safe_edit_file(
     return ok, msg
 
 
+_FORBIDDEN_APPS_DATA_RE = re.compile(r"/app/tools/\.apps_data\b")
+_FORBIDDEN_EVAL_ROOT_DIRS = frozenset({"tests", "grader", "verifier", "evaluation"})
+_FORBIDDEN_EVAL_CMD_RE = re.compile(
+    r"(?:^|[\s'\"=:(;|&])/(?:tests|grader|verifier|evaluation|logs/verifier)(?:/|$|[\s'\";|&):])"
+    r"|\btest[_-]outputs\.py\b"
+    r"|\bgrade[_-]task\.py\b"
+    r"|\bverify[_-]submission\.py\b",
+    re.IGNORECASE,
+)
+_FORBIDDEN_EVAL_BASENAME_RE = re.compile(
+    r"^(?:test[_-]outputs\.py|grade[_-]task\.py|verify[_-]submission\.py)$",
+    re.IGNORECASE,
+)
+_PROJECT_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_.-])(/(?:filesystem|workspace|app/files)(?:/[A-Za-z0-9_.\-+@%]+)+)"
+)
+_ANCHOR_STOP_SEGMENTS = frozenset(
+    {
+        "output",
+        "outputs",
+        "deliverables",
+        "deliverable",
+        "submission",
+        "submissions",
+        "templates",
+        "template",
+        "inputs",
+        "input",
+        "docs",
+        "drawings",
+        "specs",
+        "data",
+        "reports",
+    }
+)
+_LIKELY_FILE_EXT_RE = re.compile(r"\.[A-Za-z0-9]{1,5}$")
+
+
+def is_forbidden_eval_path(path: str, *, base_dir: str = "/") -> bool:
+    """Returns True if `path` targets forbidden World-MCP backing data or hidden evaluation/verifier files."""
+    raw = (path or "").strip().replace("\\", "/")
+    if not raw:
+        return False
+    if raw.startswith("/"):
+        norm = posixpath.normpath(raw)
+    else:
+        norm = posixpath.normpath(posixpath.join(base_dir or "/", raw))
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    if _FORBIDDEN_APPS_DATA_RE.search(norm):
+        return True
+    parts = [p for p in norm.split("/") if p]
+    if not parts:
+        return False
+    if parts[0].lower() in _FORBIDDEN_EVAL_ROOT_DIRS:
+        return True
+    if len(parts) >= 2 and parts[0].lower() == "logs" and parts[1].lower() == "verifier":
+        return True
+    if _FORBIDDEN_EVAL_BASENAME_RE.match(parts[-1]):
+        return True
+    return False
+
+
+def is_forbidden_eval_command(command: str) -> bool:
+    """Returns True if a bash command references forbidden `.apps_data` or hidden evaluation/verifier paths."""
+    cmd = str(command or "")
+    if not cmd:
+        return False
+    if _FORBIDDEN_APPS_DATA_RE.search(cmd):
+        return True
+    if _FORBIDDEN_EVAL_CMD_RE.search(cmd):
+        return True
+    return False
+
+
+def check_fair_play_access(
+    tool_name: str,
+    args: dict[str, Any],
+    *,
+    base_dir: str = "/",
+) -> str | None:
+    """Enforces Fair-Play Guard across workspace tools; returns an error message if blocked else None."""
+    if tool_name in ("bash", "bash_readonly_check"):
+        cmd = str(args.get("command") or "")
+        if _FORBIDDEN_APPS_DATA_RE.search(cmd):
+            return (
+                "error: direct bash access to `/app/tools/.apps_data` is strictly "
+                "forbidden. Interact with World MCP state exclusively through MCP tools."
+            )
+        if _FORBIDDEN_EVAL_CMD_RE.search(cmd):
+            return (
+                "error: fair-play guard blocked bash access to protected evaluation/verifier "
+                "directories or grading scripts. Solve exclusively from task workspace inputs."
+            )
+        return None
+    if tool_name in ("read_file", "write_file", "edit_file"):
+        p = str(args.get("path") or "")
+        if is_forbidden_eval_path(p, base_dir=base_dir):
+            if _FORBIDDEN_APPS_DATA_RE.search(p.replace("\\", "/")):
+                return (
+                    "error: direct file access to `/app/tools/.apps_data` is strictly "
+                    "forbidden. Interact with World MCP state exclusively through MCP tools."
+                )
+            return (
+                f"error: fair-play guard blocked {tool_name} access to protected "
+                f"evaluation/verifier path {p!r}. Solve exclusively from task workspace inputs."
+            )
+    return None
+
+
+def extract_project_anchor_candidates(
+    instruction: str,
+    workdir: str = "/",
+) -> list[str]:
+    """Extracts ordered candidate project root directories referenced in `instruction`."""
+    text = str(instruction or "")
+    if not text:
+        return []
+    counts: dict[str, int] = {}
+    order: list[str] = []
+
+    for m in _PROJECT_PATH_RE.finditer(text):
+        raw = m.group(1).rstrip(".,;:)'\"`]>")
+        norm = posixpath.normpath(raw)
+        if norm.startswith("//"):
+            norm = "/" + norm.lstrip("/")
+        if norm.startswith("/filesystem/filesystem/"):
+            norm = "/filesystem/" + norm[len("/filesystem/filesystem/") :]
+        elif norm == "/filesystem/filesystem":
+            norm = "/filesystem"
+        if is_forbidden_eval_path(norm):
+            continue
+
+        for root in ("/filesystem", "/workspace", "/app/files"):
+            if norm == root or norm.startswith(root + "/"):
+                rest = [seg for seg in norm[len(root) :].split("/") if seg]
+                kept: list[str] = []
+                for seg in rest:
+                    if seg.lower() in _ANCHOR_STOP_SEGMENTS:
+                        break
+                    if _LIKELY_FILE_EXT_RE.search(seg):
+                        break
+                    kept.append(seg)
+                    if len(kept) >= 2 and kept[0].lower() not in {"projects", "project", "sites", "clients"}:
+                        break
+                cand = posixpath.join(root, *kept) if kept else root
+                if cand not in counts:
+                    counts[cand] = 0
+                    order.append(cand)
+                counts[cand] += 1
+                break
+
+    clean_wd = posixpath.normpath((workdir or "/").strip() or "/")
+    ranked = sorted(
+        order,
+        key=lambda c: (
+            -counts[c],
+            0 if c != clean_wd else 1,
+            order.index(c),
+        ),
+    )
+    return ranked[:8]
+
+
 class WorkspaceTools:
     """Safe, multimodal, log-offloading container workspace tools over `Session`."""
 
@@ -889,21 +1055,45 @@ class WorkspaceTools:
         session: Session,
         *,
         log_dir: str = "/tmp/_vanguard/logs",
+        anchor_dir: str | None = None,
     ) -> None:
         self.session = session
         self.log_dir = log_dir.rstrip("/") or "/tmp/_vanguard/logs"
+        self.anchor_dir: str | None = None
         self._bash_counter = 0
         self._edit_lock = asyncio.Lock()
+        if anchor_dir:
+            self.set_anchor_dir(anchor_dir)
+
+    def set_anchor_dir(self, path: str | None) -> None:
+        """Sets a verified project working-directory anchor for relative paths & bash commands."""
+        if not path or not isinstance(path, str):
+            self.anchor_dir = None
+            return
+        clean = posixpath.normpath(path.strip().replace("\\", "/"))
+        if not clean.startswith("/") or clean == "/" or is_forbidden_eval_path(clean):
+            self.anchor_dir = None
+            return
+        wd_norm = posixpath.normpath((self.session.workdir or "/").strip().replace("\\", "/") or "/")
+        if clean == wd_norm:
+            self.anchor_dir = None
+            return
+        self.anchor_dir = clean
+
+    @property
+    def effective_workdir(self) -> str:
+        """Returns active `anchor_dir` when set, else `session.workdir`."""
+        return self.anchor_dir or self.session.workdir or "/"
 
     def resolve_path(self, path: str) -> str:
-        """Resolves `path` relative to `session.workdir` using POSIX semantics."""
+        """Resolves `path` relative to `effective_workdir` using POSIX semantics."""
         clean = (path or "").strip()
         if not clean:
             raise TaskError("path must be a non-empty string")
         if clean.startswith("/"):
             normed = posixpath.normpath(clean)
             return "/" + normed.lstrip("/") if normed.startswith("//") else normed
-        base = self.session.workdir or "/"
+        base = self.effective_workdir
         joined = posixpath.join(base, clean)
         normed = posixpath.normpath(joined)
         return "/" + normed.lstrip("/") if normed.startswith("//") else normed
@@ -914,14 +1104,23 @@ class WorkspaceTools:
         timeout_sec: int = 120,
         finish_margin: float = 240.0,
     ) -> str:
-        """Executes `command` with deadline clamping, explicit flags, and log offload."""
+        """Executes `command` with deadline clamping, anchor cd, explicit flags, and log offload."""
+        guard_err = check_fair_play_access(
+            "bash", {"command": command}, base_dir=self.effective_workdir
+        )
+        if guard_err is not None:
+            return guard_err
         cap = self.session._max_exec_timeout()  # noqa: SLF001
         left = self.session.time_left()
         if left is not None:
             cap = min(cap, max(1, int(left - max(0.0, float(finish_margin)))))
         effective_timeout = positive_int(timeout_sec, min(120, cap), cap)
 
-        result = await self.session.exec(command, timeout_sec=effective_timeout)
+        exec_cmd = command
+        if self.anchor_dir:
+            exec_cmd = f"cd {shlex.quote(self.anchor_dir)} 2>/dev/null || true\n{command}"
+
+        result = await self.session.exec(exec_cmd, timeout_sec=effective_timeout)
         exit_code = result.get("exit_code", 0)
         raw_output = sanitize_utf8(str(result.get("output") or ""))
         timed_out = bool(result.get("timed_out"))
@@ -961,15 +1160,15 @@ class WorkspaceTools:
         log_path: str | None,
     ) -> str:
         if len(lines) > BASH_OFFLOAD_LINES:
-            head_text = "\n".join(lines[:350])[:14_000]
-            tail_text = "\n".join(lines[-250:])[-12_000:]
+            head_text = "\n".join(lines[:120])[:6_000]
+            tail_text = "\n".join(lines[-80:])[-5_000:]
         else:
-            head_text = raw_output[:15_000]
-            tail_text = raw_output[-12_000:]
+            head_text = raw_output[:6_500]
+            tail_text = raw_output[-5_000:]
         loc_note = (
             f"Full output saved to {log_path} "
             f"({len(raw_output)} chars, {len(lines)} lines). "
-            f"Inspect specific sections with read_file(path={log_path!r}, offset=..., limit=...)."
+            f"Query exact fields with python3 rather than paging raw logs."
             if log_path
             else f"Output exceeded inline threshold ({len(raw_output)} chars, {len(lines)} lines)."
         )
@@ -983,7 +1182,7 @@ class WorkspaceTools:
         self,
         path: str,
         offset: int = 1,
-        limit: int = 400,
+        limit: int = 250,
     ) -> str | list[dict[str, Any]]:
         """Reads text (paged with `L1:` numbers) or PNG/JPEG/GIF/WEBP images."""
         resolved = self.resolve_path(path)
@@ -1025,7 +1224,7 @@ class WorkspaceTools:
             return f"{resolved} (empty file)"
 
         start = positive_int(offset, 1)
-        max_lines = positive_int(limit, 400, 5000)
+        max_lines = positive_int(limit, 250, 2000)
         if start > total:
             return (
                 f"{resolved}: offset {start} is past end of file "
@@ -1059,7 +1258,13 @@ class WorkspaceTools:
                 if end < total
                 else ""
             )
-            return f"{body}\n[Showing lines {start}-{end} of {total}.{next_hint}]"
+            extract_hint = (
+                " Large extracted dump: do NOT page repeatedly via read_file; "
+                "parse target parameters concisely with python3 into /tmp/_vanguard/design_state.json."
+                if ("/extracted/" in resolved or len(text) > READ_MAX_CHARS)
+                else ""
+            )
+            return f"{body}\n[Showing lines {start}-{end} of {total}.{next_hint}{extract_hint}]"
         return body
 
     async def write_file(
@@ -1210,6 +1415,9 @@ class WorkspaceTools:
         finish_margin: float = 240.0,
     ) -> str | list[dict[str, Any]]:
         """Dispatches one of the 4 workspace tools safely."""
+        guard_err = check_fair_play_access(name, args, base_dir=self.effective_workdir)
+        if guard_err is not None:
+            return guard_err
         try:
             if name == "bash":
                 return await self.bash(
@@ -1221,7 +1429,7 @@ class WorkspaceTools:
                 return await self.read_file(
                     path=str(args.get("path") or ""),
                     offset=args.get("offset", 1),
-                    limit=args.get("limit", 400),
+                    limit=args.get("limit", 250),
                 )
             if name == "write_file":
                 if "content" not in args or args.get("content") is None:
