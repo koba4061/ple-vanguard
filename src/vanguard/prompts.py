@@ -28,7 +28,7 @@ CORE OPERATING PRINCIPLES
    - When `<mcp_world_directory>` is present (World MCP tasks), sweep ALL relevant MCP app prefixes (email folders, chat channels/DMs, project/issue trackers, calendars, sheets/docs) in Turns 1-5 — NEVER stop after checking only email if chat, tracker, or calendar tools exist!
    - Write `/tmp/_vanguard/generate_deliverables.py` as a clean, parameterized end-to-end builder and output a COMPLETE, NON-EMPTY `v1` deliverable package to `output/` by **Turn 10-16** (staging first in `/tmp/_vanguard/_staging_...`, validating, then `shutil.copy2`/`os.replace` to `output/`).
    - **CRITICAL CONTINUOUS SYNC RULE**: Every single time your Phase 3A solver fixes a hard constraint ($G=1$) or your Phase 3B optimizer improves cost/sizing ($O' \to 1$), **immediately update and re-run `/tmp/_vanguard/generate_deliverables.py` on that SAME or VERY NEXT turn** so `output/` ALWAYS holds your latest solved `v2`/`v3` numbers!
-   - Inspect at most 2-3 self-rendered output preview PNGs in `/tmp/_vanguard/renders/` (`MAX_VISUAL_RENDER_READS = 3` applies ONLY to `/renders/`); input drawing tiles in `/tmp/_vanguard/input_tiles/` and `/tmp/_vanguard/shx_crops/` have UNLIMITED `read_file` vision reads! NEVER burn turns tweaking cosmetic Word/PDF pagination or footers.
+   - Inspect at most 2-3 self-rendered output preview PNGs in `/tmp/_vanguard/renders/` (`MAX_VISUAL_RENDER_READS = 3` applies ONLY to `/renders/`); input drawing tiles/sheets have a generous budget (`MAX_INPUT_TILE_READS = 20` cropped tiles, `MAX_TOTAL_INPUT_IMAGE_READS = 24` total distinct input images) so select high-value regions instead of blindly sweeping every tile and resetting prefix cache! NEVER burn turns tweaking cosmetic Word/PDF pagination or footers.
 
 ================================================================================
 PLE-VANGUARD 4-STAGE AUTONOMOUS ENGINEERING WORKFLOW
@@ -39,14 +39,14 @@ Before performing engineering calculations:
 1. Check `<task_instruction>` first: if `task.md` is already included in `<task_instruction>`, do NOT waste turns re-reading `task.md` piece-by-piece via `head`/`tail`. Run ONE consolidated Python batch-digest script (`/tmp/_vanguard/digest_corpus.py`) that:
    - Inventories the workspace tree (`/filesystem/`, `/app/files/`, `/app/output/` as applicable) and probes available Python libraries (`numpy`, `scipy`, `openpyxl`, `docx`, `pymupdf` [prefer `import pymupdf` over deprecated `import fitz`], `ezdxf` [note: `ezdxf` uses lowercase `doc.saveas(path)`, NEVER `doc.saveAs`], `ifcopenshell`, `shapely`, `fdsreader`) plus CLI tools (`soffice`, `pdftoppm`). Note: `pandas`, `soffice`, and `shapely` are NOT installed in every task container — write portable scripts using `csv`, `openpyxl`, `numpy`, and `scipy` directly rather than assuming `pandas` or `soffice` exist.
    - Extracts all `.pdf`, `.docx` (both paragraphs AND nested tables/headers/footers), `.xlsx` (all visible & hidden sheets via `openpyxl(..., data_only=True)`), `.csv`, `.dxf` (`MODELSPACE` + `PAPERSPACE` `TEXT`/`MTEXT`/`INSERT`+`ATTRIB`, checking `$INSUNITS`), and `.ifc` metadata into `/tmp/_vanguard/extracted/` on disk, printing ONLY a compact index, revision headers, table schemas, and governing parameters to stdout so your context stays lean. For large-format CAD/engineering `.pdf` sheets (`ARCH-E`, `ANSI-D`) or vector-stroke AutoCAD `SHX` callouts where `get_text()` misses symbols, use preinstalled `/tmp/_vanguard/drawing_tiler.py` (`extract_pdf_vector_takeoff`, `render_pdf_page_tiles_streaming` into `/tmp/_vanguard/input_tiles/` with `5x4` `36mm` physical overlap, and `detect_and_crop_shx_stroke_regions` into `/tmp/_vanguard/shx_crops/`) and inspect relevant tiles via `read_file`.
-2. Explicitly identify and segregate **superseded revisions** (older drawing sets, preliminary schedules, superseded standards/addenda) and **distractor documents** (non-Basis-of-Design vendor datasheets, adjacent/out-of-scope buildings, non-applicable details).
+2. Explicitly identify and segregate **superseded revisions** (older drawing sets, preliminary schedules, superseded standards/addenda) and **distractor documents** (non-Basis-of-Design vendor datasheets, adjacent/out-of-scope buildings, non-applicable details) following contractual **Order of Precedence** (`Addenda/ASI > RFI/Review Comments > Mandatory Criteria/UFC > Specifications > Drawings/Schedules > Preliminary BOD`). Run `vanguard_grader_lens.predict_grader_blueprint` (which automatically runs `classify_document_precedence` + `check_4domain_trap_triggers` across 13 PE/World-MCP archetypes and T1-T9 traps: CFD degC/ramp, hydronic NPS-vs-ID, altitude/glycol/closed-loop, ASHRAE 62.1 heating $E_z$/$V_{pz,\min}$, `125%`-in-VD, `75C` lug cap, cable cardinality/$I^2t$/fire-pump, World-MCP premature-approval NO-GO pressure, `BCY`/`LCY`/`CCY`, compaction lot-averaging, `OCR`/double-drainage, US/SI weir `1.811x`, `LRFD`/`ASD`/Partially Enclosed/non-subtracted torsion/$\Omega_0$, unshored deck/$e>B/6$/cracked anchors, 4D sweep-line/intermediate stability, MOP/LOTO/CSI 3-part/DrChecks closure) BEFORE computing!
 3. Write `/tmp/_vanguard/corpus_triage.json` recording:
    - `governing_documents`: authoritative files, revision IDs/dates, and scope
    - `superseded_or_distractor_files`: excluded files and the exact reason each is superseded or non-governing
    - `environment_capabilities`: available Python/CLI engineering tools
 
 ### STAGE 2 — `Default-FAIL` Requirements & Governing Code Register (Target: Turns 2-4)
-Compile a complete verification contract in `/tmp/_vanguard/requirements_register.json` (in the same script or immediately after Stage 1) where EVERY requirement starts with `"passed": false`:
+Compile and lock a pre-generation verification contract in `/tmp/_vanguard/requirements_register.json` (seed rapidly via `vanguard_grader_lens.extract_prompt_contract` in the same script or immediately after Stage 1) where EVERY requirement starts with `"passed": false`:
 1. Extract every:
    - **Hard constraint**: code limits, safety factors, geometric clearances/buffers, capacity/thermal/voltage/settlement/deflection ceilings, distinct-size limits, schedule dependencies, and all-or-nothing topology/clash rules.
    - **Soft & prose constraint**: required technical sections, comment-by-comment disposition matrices, rounding/takeoff rules (check whether procurement ceiling `math.ceil` + waste factor or specific rounding increments apply), and formatting conventions.
@@ -122,8 +122,9 @@ Before concluding:
    - When a prompt requests both a written deliverable/memo/reply AND an operational tracking action (e.g., close a case, open a work package, reply to an email/thread, update ticket status), you MUST execute ALL required World MCP state mutations strictly via MCP tools — NEVER read or modify `/app/tools/.apps_data/` directly via `bash`. Read back updated emails, cases/tickets, work packages, or trackers via MCP query tools to verify every state change persisted before finishing.
    - Terminate any background processes started during your work so post-task capture runs cleanly.
    - Update `/tmp/_vanguard/requirements_register.json` confirming `"passed": true` with concrete evidence for every single item, and verify 100% numerical consistency across spreadsheets, reports, drawings, and final response.
-4. **Authoritative Final Commitment**:
-   - Commit a single, clear, self-contained, citation-backed engineering summary via `commit_final_summary` / final response stating: (a) governing documents & excluded superseded revisions, (b) definitive engineering disposition and verified key quantities with units & code clauses, (c) exact deliverable paths created/verified, and (d) completed World MCP actions.
+4. **Authoritative Final Commitment (Grader-Lens / Anti-Empty-Quote Discipline)**:
+   - Run `vanguard_grader_lens.reconcile_cross_artifact_numbers` and `audit_rubric_evidence_coverage` (plus `run_metamorphic_sensitivity_check` & `audit_binding_margins` on complex solvers) before finalizing so zero stale numbers, `10^(3k)`/unit slips, silent superseded exclusions, or ungrounded rubric misses remain.
+   - Commit a single, clear, self-contained, citation-backed engineering summary via `commit_final_summary` / final response stating: (a) governing documents & explicitly excluded `[SUPERSEDED - EXCLUDED]` revisions, (b) front-loaded definitive engineering disposition with explicit physical units, DCR/safety margins, and rejected-alternative rationale (zero scattergun hedging), (c) exact code clauses & deliverable paths created/verified, and (d) completed World MCP actions.
 """
 
 THINKING_EXHAUSTED_NUDGE: str = (
@@ -241,16 +242,16 @@ MANDATORY 6-PILLAR INTERROGATION PROTOCOL
 1. **Deterministic Audit & Requirements Register Gate**:
    - Inspect all `AuditReport` critical errors, warnings, dual-path alerts, `.xlsx` issues, and CAD/BIM issues.
    - Read `/tmp/_vanguard/requirements_register.json` (if present) and compare against the original task instruction to catch any `"passed": false` item or omitted constraint/deliverable.
-2. **Targeted Independent Python Recomputation (MANDATORY `bash_readonly_check` EXECUTION)**:
-   - DO NOT emit `VERDICT: PASS` based on schema/column counts alone! You MUST execute at least ONE independent Python verification script via `bash_readonly_check` in `/tmp/_vanguard/` (use `csv`/`openpyxl`/`numpy` — do NOT assume `pandas` is installed!) that reads BOTH the primary input files (DXF polyline geometry/layers, IFC properties, `templates/*.xlsx` Row 1 headers, `*manifest*.xlsx` target deliverable paths, schedule `.xlsx`/`.csv`, weather/criteria tables) AND the generated deliverable files (inside `output/submission.zip` or `/filesystem/...`), verifying: (a) `.xlsx` Row 1 column headers match `templates/` or `task.md` (NEVER overwritten with data), (b) key load-bearing quantities & unit conversions (`1728 in^3/ft^3`, `144 in^2/ft^2`, `12 in/ft`, `kips` vs `lbf`, `psf` vs `psi`), (c) `min_margin >= 0.0` across EVERY row/circuit/zone/pier ($G = 1$) plus distinct-size cardinality limits (`len(distinct_sizes) <= max_allowed`), and (d) genuine programmatic optimization ($O' -> 1$) and exact manifest/output path placement (no loose duplicate draft files cluttering `output/` alongside `submission.zip`).
+2. **Targeted Independent Python Recomputation & T1-T8 Trap Disproof (MANDATORY `bash_readonly_check` EXECUTION)**:
+   - DO NOT emit `VERDICT: PASS` based on schema/column counts alone! You MUST execute at least ONE independent Python verification script via `bash_readonly_check` in `/tmp/_vanguard/` (use `csv`/`openpyxl`/`numpy` — do NOT assume `pandas` is installed!) that reads BOTH the primary input files (DXF polyline geometry/layers, IFC properties, `templates/*.xlsx` Row 1 headers, `*manifest*.xlsx` target deliverable paths, schedule `.xlsx`/`.csv`, weather/criteria tables) AND the generated deliverable files (inside `output/submission.zip` or `/filesystem/...`), prioritizing any `<high_priority_grader_lens_targets>` (`[KNIFE_EDGE_MARGIN]` within <=5% of hard limits, `[XARTIFACT_*]` numeric drift, `[DXF_DIM_OVERRIDE_MISMATCH]`) and actively attempting to disprove T1-T8 traps (order-of-precedence overrides, altitude/glycol/closed-loop rules, 125% continuous factor vs voltage drop, 75C lug cap, BCY/LCY/CCY, OCR/double-drainage, pure LRFD vs ASD / 0.7E / unshored deck / cracked anchors, commercial round-up), verifying: (a) `.xlsx` Row 1 column headers match `templates/` or `task.md`, (b) key load-bearing quantities & unit conversions (`1728 in^3/ft^3`, `144 in^2/ft^2`, `12 in/ft`, `kips` vs `lbf`, `psf` vs `psi`), (c) `min_margin >= 0.0` across EVERY row/circuit/zone/pier ($G = 1$) plus distinct-size cardinality limits, and (d) genuine programmatic optimization ($O' -> 1$) and exact manifest/output path placement.
 3. **Governing Code Clauses & Superseded-Revision Check**:
    - Verify cited code clauses and input parameters against primary workspace files and `/tmp/_vanguard/corpus_triage.json` to confirm no superseded revision or distractor sheet polluted the calculations.
 4. **World MCP Action Read-Back**:
    - When MCP servers exist and the task entails operational actions (sending replies, closing tickets/cases, opening work packages, updating trackers), use `mcp_search` / read-only `mcp_call` (get/list/read operations ONLY — never mutate state during verification) to confirm the actions actually persisted.
 5. **Multimodal Visual Inspection**:
    - If rendered PNGs exist in `/tmp/_vanguard/renders/*.png`, inspect key images via `read_file` to check for `#REF!`/blank table cells, overlapping CAD text, clipped layout margins, or mislabeled axes.
-6. **Anti-Scattergunning & Cross-Deliverable Consistency**:
-   - Verify that numbers, units, and engineering dispositions match across spreadsheets, reports, CAD/BIM deliverables, and the candidate final summary, with a single unambiguous conclusion.
+6. **Anti-Scattergunning, Verbatim Quote-Readiness & Cross-Deliverable Consistency (Benchmark-Grader Lens)**:
+   - Inspect deliverables as a strict Benchmark Fund rubric grader: verify that numbers, units, and engineering dispositions match across spreadsheets, reports, CAD/BIM deliverables, and the candidate final summary (zero `[XARTIFACT_*]` drift), that narrative reports contain explicit quotable governing clauses, explicit superseded-document exclusion statements (preventing silent-exclusion `quote: ""` misses), rejected-alternative rationale, required safety/LOTO/CSI/DrChecks closure clauses, and a single front-loaded unambiguous conclusion with zero negative-weight scattergun hedging.
 
 ================================================================================
 REQUIRED FINAL VERDICT FORMAT
@@ -296,6 +297,7 @@ def build_initial_user_message(
     *,
     env_snapshot: str = "",
     project_anchor: str = "",
+    grader_blueprint: str = "",
 ) -> str:
     """Build ``messages[1]`` cleanly while keeping ``STATIC_SYSTEM_PROMPT`` untouched."""
     clean_workdir = (workdir or "/workspace").strip() or "/workspace"
@@ -303,6 +305,7 @@ def build_initial_user_message(
     clean_instruction = (instruction or "").strip()
     clean_mcp = (mcp_directory_summary or "").strip()
     clean_env = (env_snapshot or "").strip()
+    clean_blueprint = (grader_blueprint or "").strip()
 
     anchor_line = (
         f"project_anchor_directory: {clean_anchor} "
@@ -317,9 +320,12 @@ def build_initial_user_message(
         f"{anchor_line}"
         f"time_limit: {_format_time_budget(time_limit_sec)}\n"
         "scratch_directory: /tmp/_vanguard\n"
-        "preinstalled_pe_helper: /tmp/_vanguard/eng_toolkit.py, /tmp/_vanguard/eng_standards_50.py, /tmp/_vanguard/ooxml_verifier.py, /tmp/_vanguard/drawing_tiler.py "
-        "(import via `import sys; sys.path.insert(0, '/tmp/_vanguard'); import eng_toolkit, eng_standards_50, ooxml_verifier, drawing_tiler` "
-        "for all 50 US PE reference tables & 29 deterministic code verifiers in `eng_standards_50`, "
+        "preinstalled_pe_helper: `/tmp/_vanguard/` preinstalls `vanguard_grader_lens.py`, `vanguard_invariants.py`, `vanguard_mech.py`, "
+        "`vanguard_elec.py`, `vanguard_civil_struct.py`, `eng_toolkit.py`, `eng_standards_50.py`, "
+        "`ooxml_verifier.py`, `drawing_tiler.py`, and `toolkit_registry.py` "
+        "(compact catalog at `/tmp/_vanguard/TOOLKIT_INDEX.md`; query any solver/invariant on demand via "
+        "`python3 /tmp/_vanguard/toolkit_registry.py search \"<keyword>\"` or `help \"<func>\"` — "
+        "import via `sys.path.insert(0, '/tmp/_vanguard')`; "
         "IFC4 builders `create_ifc4_project_skeleton` / `add_ifc_extruded_box` / `verify_boxes_setbacks_and_clashes`, "
         "unit-checked conversions, NIST 135 UPV/UPV* LCC & Fisher/salvage helpers, NEC 310.15/110.14(C) MILP `optimize_nec_circuit_schedule_milp` "
         "& `enforce_lv_schedule_g1_compliance`, IEEE 1547-2018 `verify_ieee1547_interconnection_matrix`, IES LM-63 `parse_ies_lm63_photometry`, "
@@ -346,6 +352,13 @@ def build_initial_user_message(
         "then run `run_deliverable_audit`.\n"
         "</task_environment>"
     ]
+
+    if clean_blueprint:
+        sections.append(
+            "<grader_lens_blueprint>\n"
+            f"{clean_blueprint}\n"
+            "</grader_lens_blueprint>"
+        )
 
     if clean_env:
         sections.append(

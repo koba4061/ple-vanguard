@@ -427,6 +427,42 @@ def parse_challenger_verdict(
     )
 
 
+_GRADER_LENS_PRIORITY_TAGS: tuple[str, ...] = (
+    "[TABLE_ALL_PASS_CONTRADICTION]",
+    "[TABLE_HARD_FAIL_PRESENT]",
+    "[KNIFE_EDGE_MARGIN]",
+    "[XARTIFACT_SCALE_SLIP]",
+    "[XARTIFACT_NUMERIC_DRIFT]",
+    "[DISPOSITION_BLANK_OR_DEFERRAL]",
+    "[DISPOSITION_STUB_OR_MISSING_REFS]",
+    "[CSI_SPEC_MISSING_PART]",
+    "[SPEC_UNRESOLVED_EDIT_BRACKET]",
+    "[MOP_MISSING_SAFETY_ISOLATION]",
+    "[MOP_MISSING_ACCEPTANCE_CRITERIA]",
+    "[MOP_MISSING_ABORT_ROLLBACK]",
+    "[NARRATIVE_SUPERSEDED_UNQUALIFIED]",
+    "[NARRATIVE_SILENT_EXCLUSION]",
+    "[RUBRIC_HEDGED_VERDICT]",
+    "[REPORT_DRAFT_PLACEHOLDER]",
+    "[RUBRIC_MISSING_RATIONALE]",
+    "[RUBRIC_NO_QUANTITATIVE_EVIDENCE]",
+    "[DXF_DIM_OVERRIDE_MISMATCH]",
+    "[XLSX_HARDCODE_IN_FORMULA_COL]",
+    "[REGISTER_MISSING]",
+)
+
+
+def extract_grader_lens_priority_targets(audit_report: AuditReport | None) -> list[str]:
+    """Extract CATTS knife-edge and Grader-Lens audit flags for prioritized Challenger interrogation."""
+    if audit_report is None:
+        return []
+    targets: list[str] = []
+    for entry in (*audit_report.critical_errors, *audit_report.warnings):
+        if any(tag in entry for tag in _GRADER_LENS_PRIORITY_TAGS):
+            targets.append(entry)
+    return targets[:10]
+
+
 def _build_challenger_initial_prompt(
     instruction: str,
     candidate_summary: str,
@@ -459,6 +495,15 @@ def _build_challenger_initial_prompt(
             f"{audit_report.format_for_prompt()}\n"
             "</deterministic_audit_report>"
         )
+        priority_targets = extract_grader_lens_priority_targets(audit_report)
+        if priority_targets:
+            bullets = "\n".join(f"- {t}" for t in priority_targets)
+            sections.append(
+                "<high_priority_grader_lens_targets>\n"
+                "CATTS / Benchmark-Designer Priority Audit Targets (interrogate and independently verify these FIRST):\n"
+                f"{bullets}\n"
+                "</high_priority_grader_lens_targets>"
+            )
 
     sections.append(
         "<original_task_instruction>\n"

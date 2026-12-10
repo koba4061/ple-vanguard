@@ -216,7 +216,7 @@ def _stream_from_turn(
 def test_neon_xhigh_profile_vs_carbon_argon_high_clamping(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    assert vanguard.__version__ == "2.0.0"
+    assert vanguard.__version__ == "2.1.0"
 
     neon = detect_profile("gemini-4-neon", "google-cloud/gemini-4-neon")
     assert neon.family == "gemini"

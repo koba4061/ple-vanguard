@@ -42,7 +42,9 @@ DIRECT_MAX_TOOLS = DEFAULT_STATIC_ROUTER_MAX_DIRECT_TOOLS
 DIRECT_MAX_SCHEMA_CHARS = DEFAULT_STATIC_ROUTER_MAX_SCHEMA_CHARS
 SEARCH_MAX_CHARS = 25_000
 CALL_MAX_TEXT_CHARS = 35_000
+RESOURCE_RAW_MAX_CHARS = 2_000_000
 MAX_INLINE_IMAGE_B64 = 7_000_000
+DEFAULT_MCP_LOG_DIR = "/tmp/_vanguard/logs"
 
 RECONNECT_HTTP_STATUSES = frozenset({400, 404, 410, 502, 503, 504})
 
@@ -886,6 +888,8 @@ class MCPSupervisor:
         self.mutation_log: list[dict[str, Any]] = []
         self._direct_openai_tools: list[dict[str, Any]] = []
         self._call_seq: int = 0
+        self._mcp_log_counter: int = 0
+        self.log_dir: str = DEFAULT_MCP_LOG_DIR
         self.state_differ = MCPStateSnapshotDiffer()
 
     @property
@@ -1548,7 +1552,7 @@ class MCPSupervisor:
                 elif kind in ("resource", "resource_link"):
                     payload = item.get("resource") if kind == "resource" else item
                     text_parts.append(
-                        json.dumps(payload, ensure_ascii=False)[:CALL_MAX_TEXT_CHARS]
+                        json.dumps(payload, ensure_ascii=False)[:RESOURCE_RAW_MAX_CHARS]
                     )
                 else:
                     text_parts.append(
@@ -1607,13 +1611,28 @@ class MCPSupervisor:
 
         body = "\n".join(text_parts) if text_parts else "(no text content)"
         if len(body) > CALL_MAX_TEXT_CHARS:
+            raw_len = len(body)
+            saved_log_path: str | None = None
+            if self.session is not None and hasattr(self.session, "write_file"):
+                self._mcp_log_counter += 1
+                safe_tool = re.sub(r"[^A-Za-z0-9_.-]+", "_", rec.qual_name).strip("._")[:48] or "mcp"
+                cand_path = f"{self.log_dir.rstrip('/')}/mcp_{self._mcp_log_counter:04d}_{safe_tool}.log"
+                try:
+                    await self.session.write_file(cand_path, body, append=False)
+                    saved_log_path = cand_path
+                except Exception:  # noqa: BLE001
+                    saved_log_path = None
             head_n = CALL_MAX_TEXT_CHARS * 2 // 3
             tail_n = CALL_MAX_TEXT_CHARS - head_n
-            body = (
-                f"{body[:head_n]}\n"
-                f"[... {len(body) - CALL_MAX_TEXT_CHARS} chars clipped ...]\n"
-                f"{body[-tail_n:]}"
-            )
+            omitted = raw_len - CALL_MAX_TEXT_CHARS
+            if saved_log_path:
+                clip_note = (
+                    f"[... {omitted} chars clipped; FULL raw MCP output ({raw_len:,} chars) "
+                    f"saved losslessly to {saved_log_path} — inspect via read_file/grep ...]"
+                )
+            else:
+                clip_note = f"[... {omitted} chars clipped ...]"
+            body = f"{body[:head_n]}\n{clip_note}\n{body[-tail_n:]}"
         if is_error:
             body = f"error: {body} [Expected schema for {rec.qual_name}: {{{sig_hint}}}]"
 

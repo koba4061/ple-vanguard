@@ -534,7 +534,10 @@ def test_audit_requirements_register_passed_false_gate_and_run_container_audit(
         assert inline_code.startswith('python3 -c "')
         py_snippet = inline_code[len('python3 -c "') : -1]
         subprocess.run(
-            [sys.executable, "-c", py_snippet],
+            [sys.executable, "-"],
+            input=py_snippet,
+            text=True,
+            encoding="utf-8",
             check=True,
             timeout=timeout_sec,
         )

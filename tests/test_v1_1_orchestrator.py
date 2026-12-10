@@ -281,7 +281,7 @@ def _make_mcp_http_handler(
 
 
 def test_v1_1_version_submission_yaml_and_static_prompt_invariants() -> None:
-    assert vanguard.__version__ == "2.0.0"
+    assert vanguard.__version__ == "2.1.0"
     assert vanguard.estimate_call_cost_usd is estimate_call_cost_usd
 
     sub = yaml.safe_load((REPO_ROOT / "submission.yaml").read_text(encoding="utf-8"))

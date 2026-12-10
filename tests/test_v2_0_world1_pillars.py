@@ -1206,7 +1206,7 @@ async def test_pillar7_static_router_batch_jsonrpc_state_diff_and_final_sync(
 
 
 def test_zero_task_id_branching_and_clean_room_hygiene() -> None:
-    assert vanguard.__version__ == "2.0.0"
+    assert vanguard.__version__ == "2.1.0"
 
     # Collect any task folder slugs from sibling `../01_upstream_ple` if present
     upstream_tasks_dir = REPO_ROOT.parent / "01_upstream_ple" / "tasks"

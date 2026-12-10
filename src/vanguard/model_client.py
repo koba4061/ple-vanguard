@@ -999,6 +999,14 @@ class _StreamAccumulator:
         get = usage.get if isinstance(usage, dict) else lambda k, d=None: getattr(usage, k, d)
         prompt_tok = get("prompt_tokens") or get("input_tokens") or 0
         comp_tok = get("completion_tokens") or get("output_tokens") or 0
+        comp_details = get("completion_tokens_details") or get("output_tokens_details")
+        if not comp_tok and comp_details is not None:
+            cdget = (
+                comp_details.get
+                if isinstance(comp_details, dict)
+                else lambda k, d=None: getattr(comp_details, k, d)
+            )
+            comp_tok = cdget("reasoning_tokens") or 0
         details = get("prompt_tokens_details") or get("input_tokens_details")
         cached = 0
         if details is not None:

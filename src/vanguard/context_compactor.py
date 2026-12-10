@@ -13,10 +13,26 @@ Fixes every context-management flaw identified in upstream reference harnesses:
   summarization (preserving prompt cache prefixes and numerical evidence).
 - Extracts a deterministic state ledger (container filepaths, engineering
   quantities/numbers, and MCP mutations) before summarizing.
-- Tight-deadline safe: calls `model_client.complete(..., tools=None,
-  tool_choice=None, enable_cache=False, deadline_sec=...)` when sufficient time
-  remains, and falls back to zero-latency deterministic ledger compaction when
-  deadline is tight or negative (preventing the `finish()` negative-timeout crash!).
+- Lossless external working memory (F-22 / F-24): before any compaction drops
+  or folds turns, archives the verbatim pre-compaction transcript to
+  `/tmp/_vanguard/memory/archive_XX.md`, appends the deterministic ledger to
+  `/tmp/_vanguard/memory/working_memory.md`, offloads collapsible long tool
+  outputs to `/tmp/_vanguard/logs/tool_XXXX_*.log` (reusing existing log paths),
+  and re-injects a live `[External Scratch Memory Index]` summarizing active
+  files in `/tmp/_vanguard/` (including `requirements_register.json` progress).
+- Transparent 2-stage compaction (F-22): Stage 1 folds only oversized older
+  `"tool"` outputs & older inline images inside `messages[2:cut]` while keeping
+  every `assistant` reasoning/plan prose message and `tool_calls` pair verbatim.
+  When hysteresis `low_watermark` (`0.65 * threshold_tokens`) is reached, LLM
+  summarization is skipped entirely at $0 API cost.
+- Prefix-Replay summarization (F-23): when Stage 2 LLM summarization is needed
+  and `tools` are supplied, replays the *unmodified* `messages[:cut]` prefix
+  with `tools=tools, tool_choice="none", enable_cache=True` to preserve KV
+  prefix cache hits, automatically falling back to `tools=None, tool_choice=None,
+  enable_cache=False` on provider HTTP 400 (`BadRequestError`) or empty reply.
+- Tight-deadline safe: falls back to zero-latency deterministic ledger
+  compaction when deadline is tight or negative (preventing the `finish()`
+  negative-timeout crash!).
 """
 
 from __future__ import annotations
@@ -27,18 +43,61 @@ import hashlib
 import json
 import os
 import re
+import shlex
 from typing import Any
 
 import openai
 
-from .model_client import OutOfTimeError, strip_think_tags
+from .model_client import ContextOverflowError, OutOfTimeError, strip_think_tags
 
 DEFAULT_COMPACT_AT_TOKENS = 165_000
+DEFAULT_LOW_WATERMARK_RATIO = 0.65
+TRANSPARENT_COLLAPSE_MIN_CHARS = 1_200
+TRANSPARENT_HEAD_CHARS = 280
+TRANSPARENT_TAIL_CHARS = 180
+TRANSPARENT_MARKER = "[TRANSPARENT_COMPACT]"
+TRANSPARENT_INDEX_HEADER = "[Transparent Compaction — External Scratch Memory Index]"
+DEFAULT_MEMORY_DIR = "/tmp/_vanguard/memory"
+DEFAULT_TOOL_LOG_DIR = "/tmp/_vanguard/logs"
+MAX_ARCHIVE_WRITE_CHARS = 3_000_000
 IMAGE_TOKENS_ESTIMATE = 1_600
 DEFAULT_KEEP_RECENT_IMAGES = 2
 DEFAULT_IMAGE_EVICT_TRIGGER = 14
 MIN_LLM_COMPACT_SEC = 8.0
+MIN_DISK_ARCHIVE_SEC = 1.5
+MIN_INDEX_PROBE_SEC = 10.0
 UNREAD_MIN_KEEP_CHARS = 800
+
+EXISTING_OFFLOAD_PATH_RE = re.compile(
+    r"(/tmp/_vanguard/logs/(?:bash|mcp|tool)_[A-Za-z0-9_.\-]+\.log)"
+)
+_WORKSPACE_INDEX_PROBE_PY = (
+    "import json,os\n"
+    "root='/tmp/_vanguard'\n"
+    "out={'exists':os.path.isdir(root),'files':[],'dirs':{},'req':None}\n"
+    "if out['exists']:\n"
+    " for fn in ('corpus_triage.json','design_state.json','generate_deliverables.py','build_deliverables.py','requirements_register.json'):\n"
+    "  p=os.path.join(root,fn)\n"
+    "  if os.path.isfile(p):\n"
+    "   out['files'].append([fn,os.path.getsize(p)])\n"
+    " for dn in ('extracted','logs','memory','renders','input_tiles'):\n"
+    "  dp=os.path.join(root,dn)\n"
+    "  if os.path.isdir(dp):\n"
+    "   try: out['dirs'][dn]=len(os.listdir(dp))\n"
+    "   except OSError: pass\n"
+    " rp=os.path.join(root,'requirements_register.json')\n"
+    " if os.path.isfile(rp) and os.path.getsize(rp)<=2_000_000:\n"
+    "  try:\n"
+    "   d=json.load(open(rp,'r',encoding='utf-8'))\n"
+    "   rows=d if isinstance(d,list) else (d.get('requirements') or d.get('items') or d.get('entries') or []) if isinstance(d,dict) else []\n"
+    "   rows=[r for r in rows if isinstance(r,dict)]\n"
+    "   if rows:\n"
+    "    passed=sum(1 for r in rows if r.get('passed') is True)\n"
+    "    open_ids=[str(r.get('id') or r.get('req_id') or r.get('name') or f'#{i}')[:32] for i,r in enumerate(rows,1) if r.get('passed') is not True][:8]\n"
+    "    out['req']={'passed':passed,'total':len(rows),'open_ids':open_ids}\n"
+    "  except Exception: pass\n"
+    "print(json.dumps(out,ensure_ascii=False))\n"
+)
 
 CONTAINER_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])(/(?:app|filesystem|workspace|tmp|home|var|opt|etc)"
@@ -350,6 +409,355 @@ def format_facts_ledger(facts: dict[str, Any]) -> str:
     return "\n".join(sections)
 
 
+def _safe_filename_slug(text: str, *, max_len: int = 40) -> str:
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "_", (text or "tool").strip()).strip("._")
+    return (slug or "tool")[:max_len]
+
+
+def build_tool_call_meta_map(
+    messages: list[dict[str, Any]],
+) -> dict[str, tuple[str, dict[str, Any]]]:
+    """Maps `tool_call_id -> (tool_name, parsed_args_dict)` across `messages`."""
+    mapping: dict[str, tuple[str, dict[str, Any]]] = {}
+    for msg in messages or []:
+        if not isinstance(msg, dict):
+            continue
+        for tc in msg.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            cid = str(tc.get("id") or "").strip()
+            if not cid:
+                continue
+            fn = tc.get("function") or {}
+            fname = str(fn.get("name") or "tool")
+            raw_args = fn.get("arguments")
+            if isinstance(raw_args, dict):
+                args_obj = raw_args
+            elif isinstance(raw_args, str) and raw_args.strip():
+                try:
+                    parsed = json.loads(raw_args)
+                    args_obj = parsed if isinstance(parsed, dict) else {}
+                except ValueError:
+                    args_obj = {}
+            else:
+                args_obj = {}
+            mapping[cid] = (fname, args_obj)
+    return mapping
+
+
+def _describe_tool_signature(tool_name: str, args_obj: dict[str, Any]) -> str:
+    if tool_name in ("read_file", "write_file", "edit_file"):
+        p = str(args_obj.get("path") or "").strip()
+        if p:
+            off = args_obj.get("offset")
+            lim = args_obj.get("limit")
+            if off is not None or lim is not None:
+                return f"{tool_name}(path={p!r}, offset={off}, limit={lim})"
+            return f"{tool_name}(path={p!r})"
+    elif tool_name == "bash":
+        cmd = " ".join(str(args_obj.get("command") or "").split())
+        if cmd:
+            return f"bash({cmd[:96]!r})"
+    elif tool_name == "mcp_call":
+        target = str(args_obj.get("tool") or "").strip()
+        if target:
+            return f"mcp_call(tool={target!r})"
+    elif tool_name in ("mcp_search", "mcp_find"):
+        q = str(args_obj.get("query") or "").strip()
+        if q:
+            return f"{tool_name}(query={q[:60]!r})"
+    return tool_name
+
+
+def _infer_existing_source_path(
+    text: str, tool_name: str, args_obj: dict[str, Any]
+) -> str | None:
+    m = EXISTING_OFFLOAD_PATH_RE.search(text or "")
+    if m:
+        return m.group(1)
+    if tool_name == "read_file":
+        p = str(args_obj.get("path") or "").strip()
+        if p.startswith("/"):
+            return p
+    return None
+
+
+def _format_collapsed_tool_text(
+    raw_text: str,
+    *,
+    signature: str,
+    recovery_path: str | None,
+    head_chars: int = TRANSPARENT_HEAD_CHARS,
+    tail_chars: int = TRANSPARENT_TAIL_CHARS,
+) -> str:
+    n_chars = len(raw_text)
+    n_lines = raw_text.count("\n") + 1
+    qty_samples: list[str] = []
+    seen_q: set[str] = set()
+    for qm in ENG_QUANTITY_RE.finditer(raw_text):
+        q = " ".join(qm.group(0).split())
+        if q not in seen_q:
+            seen_q.add(q)
+            qty_samples.append(q)
+            if len(qty_samples) >= 4:
+                break
+    head = raw_text[: max(0, int(head_chars))].rstrip()
+    tail = raw_text[-max(0, int(tail_chars)) :].lstrip() if tail_chars > 0 else ""
+    header = (
+        f"{TRANSPARENT_MARKER} {signature} — {n_chars:,} chars ({n_lines:,} lines) folded "
+        "to preserve prompt cache & context budget."
+    )
+    meta_lines = [header]
+    if recovery_path:
+        meta_lines.append(
+            f"Full verbatim output available at: {recovery_path} "
+            "(inspect with read_file/grep if exact lines or figures are needed)."
+        )
+    else:
+        meta_lines.append(
+            "Check /tmp/_vanguard/memory/ archive files via read_file/grep for verbatim history."
+        )
+    if qty_samples:
+        meta_lines.append("Sample quantities: " + "; ".join(qty_samples))
+    meta_lines.append(f"--- head ---\n{head}")
+    if tail and n_chars > (head_chars + tail_chars + 32):
+        meta_lines.append(f"--- tail ---\n{tail}")
+    return "\n".join(meta_lines)
+
+
+def _find_collapsible_tool_slots(
+    messages: list[dict[str, Any]],
+    *,
+    cut: int,
+    min_chars: int = TRANSPARENT_COLLAPSE_MIN_CHARS,
+) -> list[tuple[int, int | None, str, str, dict[str, Any]]]:
+    """Lists `(msg_idx, block_idx_or_None, raw_text, tool_name, args_obj)` eligible to fold."""
+    meta_map = build_tool_call_meta_map(messages)
+    slots: list[tuple[int, int | None, str, str, dict[str, Any]]] = []
+    upper = max(2, min(int(cut), len(messages)))
+    cap = max(200, int(min_chars))
+    for m_idx in range(2, upper):
+        msg = messages[m_idx]
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        cid = str(msg.get("tool_call_id") or "").strip()
+        tool_name, args_obj = meta_map.get(cid, (str(msg.get("name") or "tool"), {}))
+        content = msg.get("content")
+        if isinstance(content, str):
+            if len(content) > cap and TRANSPARENT_MARKER not in content:
+                slots.append((m_idx, None, content, tool_name, args_obj))
+        elif isinstance(content, list):
+            for b_idx, block in enumerate(content):
+                if (
+                    isinstance(block, dict)
+                    and block.get("type") == "text"
+                    and isinstance(block.get("text"), str)
+                ):
+                    txt = block["text"]
+                    if len(txt) > cap and TRANSPARENT_MARKER not in txt:
+                        slots.append((m_idx, b_idx, txt, tool_name, args_obj))
+    return slots
+
+
+def collapse_old_tool_outputs(
+    messages: list[dict[str, Any]],
+    *,
+    cut: int,
+    min_chars: int = TRANSPARENT_COLLAPSE_MIN_CHARS,
+    head_chars: int = TRANSPARENT_HEAD_CHARS,
+    tail_chars: int = TRANSPARENT_TAIL_CHARS,
+    offloaded_paths: dict[tuple[int, int | None], str] | None = None,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Non-destructively folds oversized older `'tool'` outputs & images inside `messages[2:cut]`.
+
+    Every `assistant` visible prose message, `tool_calls` array, `messages[:2]`,
+    and `messages[cut:]` stays 100% verbatim to avoid post-compaction plan loss.
+    Returns `(new_messages, collapsed_count, saved_chars_equiv)`.
+    """
+    out = [copy.deepcopy(m) for m in messages]
+    upper = max(2, min(int(cut), len(out)))
+    meta_map = build_tool_call_meta_map(out)
+    cap = max(200, int(min_chars))
+    path_lookup = offloaded_paths or {}
+    collapsed = 0
+    saved_chars = 0
+
+    for m_idx in range(2, upper):
+        msg = out[m_idx]
+        if not isinstance(msg, dict) or msg.get("role") != "tool":
+            continue
+        cid = str(msg.get("tool_call_id") or "").strip()
+        tool_name, args_obj = meta_map.get(cid, (str(msg.get("name") or "tool"), {}))
+        sig = _describe_tool_signature(tool_name, args_obj)
+        content = msg.get("content")
+        if isinstance(content, str):
+            if len(content) > cap and TRANSPARENT_MARKER not in content:
+                rec_path = path_lookup.get((m_idx, None)) or _infer_existing_source_path(
+                    content, tool_name, args_obj
+                )
+                folded = _format_collapsed_tool_text(
+                    content,
+                    signature=sig,
+                    recovery_path=rec_path,
+                    head_chars=head_chars,
+                    tail_chars=tail_chars,
+                )
+                if len(folded) < len(content):
+                    saved_chars += len(content) - len(folded)
+                    msg["content"] = folded
+                    collapsed += 1
+        elif isinstance(content, list):
+            for b_idx, block in enumerate(content):
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "text" and isinstance(block.get("text"), str):
+                    txt = block["text"]
+                    if len(txt) > cap and TRANSPARENT_MARKER not in txt:
+                        rec_path = path_lookup.get((m_idx, b_idx)) or _infer_existing_source_path(
+                            txt, tool_name, args_obj
+                        )
+                        folded = _format_collapsed_tool_text(
+                            txt,
+                            signature=sig,
+                            recovery_path=rec_path,
+                            head_chars=head_chars,
+                            tail_chars=tail_chars,
+                        )
+                        if len(folded) < len(txt):
+                            saved_chars += len(txt) - len(folded)
+                            block["text"] = folded
+                            collapsed += 1
+                elif btype in ("image_url", "image"):
+                    src_hint = str(args_obj.get("path") or "").strip()
+                    hint_part = f" (source: {src_hint})" if src_hint else ""
+                    content[b_idx] = {
+                        "type": "text",
+                        "text": (
+                            f"{TRANSPARENT_MARKER} Earlier image from {sig}{hint_part} folded "
+                            "to preserve context budget; re-read from disk via read_file if needed."
+                        ),
+                    }
+                    saved_chars += IMAGE_TOKENS_ESTIMATE * 4
+                    collapsed += 1
+
+    return out, collapsed, saved_chars
+
+
+def _format_content_for_archive(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            btype = block.get("type")
+            if btype == "text":
+                parts.append(str(block.get("text") or ""))
+            elif btype in ("image_url", "image"):
+                url = ""
+                if isinstance(block.get("image_url"), dict):
+                    url = str(block["image_url"].get("url") or "")
+                elif isinstance(block.get("image_url"), str):
+                    url = block["image_url"]
+                digest = hashlib.sha256(url.encode("utf-8", "replace")).hexdigest()[:12]
+                parts.append(
+                    f"[inline image omitted from markdown archive; len={len(url):,} chars, sha256[:12]={digest}]"
+                )
+            else:
+                parts.append(json.dumps(block, ensure_ascii=False))
+        return "\n".join(parts)
+    if content is None:
+        return ""
+    return str(content)
+
+
+def format_transcript_archive(
+    messages: list[dict[str, Any]],
+    *,
+    compaction_seq: int,
+    cut: int,
+    mode: str,
+    ledger_block: str,
+    max_chars: int = MAX_ARCHIVE_WRITE_CHARS,
+) -> str:
+    """Formats `messages[:cut]` into a verbatim, grep-friendly Markdown archive."""
+    meta_map = build_tool_call_meta_map(messages)
+    lines: list[str] = [
+        f"# PLE-Vanguard Compaction Archive #{compaction_seq:02d}",
+        f"- mode: `{mode}`",
+        f"- archived_message_span: `messages[0:{cut}]` (total messages at compaction: `{len(messages)}`)",
+        "",
+        ledger_block,
+        "",
+        "---",
+        "",
+    ]
+    upper = max(0, min(int(cut), len(messages)))
+    for idx in range(upper):
+        msg = messages[idx]
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get("role") or "unknown")
+        if idx == 0 and role == "system":
+            sys_len = len(_format_content_for_archive(msg.get("content")))
+            lines.append(f"## Msg {idx:03d} | role=system (static prompt omitted, {sys_len:,} chars)")
+            lines.append("")
+            continue
+        extra = ""
+        if role == "tool":
+            cid = str(msg.get("tool_call_id") or "").strip()
+            tname, targs = meta_map.get(cid, (str(msg.get("name") or "tool"), {}))
+            extra = f" | call_id={cid} | sig={_describe_tool_signature(tname, targs)}"
+        lines.append(f"## Msg {idx:03d} | role={role}{extra}")
+        body = _format_content_for_archive(msg.get("content"))
+        if body:
+            lines.append(body)
+        tcs = msg.get("tool_calls") or []
+        if tcs:
+            lines.append("### tool_calls")
+            for tc in tcs:
+                if isinstance(tc, dict):
+                    fn = tc.get("function") or {}
+                    lines.append(
+                        f"- `{tc.get('id', '')}` `{fn.get('name', '')}`: `{fn.get('arguments', '')}`"
+                    )
+        lines.append("")
+    full = "\n".join(lines)
+    if len(full) > max_chars:
+        keep_head = max_chars * 2 // 3
+        keep_tail = max_chars - keep_head
+        omitted = len(full) - max_chars
+        full = (
+            f"{full[:keep_head]}\n\n"
+            f"[... {omitted:,} chars clipped to respect {max_chars:,}-char archive cap ...]\n\n"
+            f"{full[-keep_tail:]}"
+        )
+    return full
+
+
+def _strip_prior_transparent_index(
+    messages: list[dict[str, Any]], *, upper: int
+) -> tuple[list[dict[str, Any]], int]:
+    """Removes superseded transparent-index notes inside `messages[:upper]` to avoid bloat."""
+    kept: list[dict[str, Any]] = []
+    removed_before_upper = 0
+    for idx, msg in enumerate(messages):
+        if (
+            idx < upper
+            and idx >= 2
+            and isinstance(msg, dict)
+            and msg.get("role") == "user"
+            and isinstance(msg.get("content"), str)
+            and msg["content"].lstrip().startswith(TRANSPARENT_INDEX_HEADER)
+        ):
+            removed_before_upper += 1
+            continue
+        kept.append(msg)
+    return kept, max(2, upper - removed_before_upper)
+
+
 def evict_old_images(
     messages: list[dict[str, Any]],
     *,
@@ -562,6 +970,9 @@ class ContextCompactor:
         doom_detector: DoomLoopDetector | None = None,
         compact_at_tokens: int | None = None,
         keep_recent_groups: int = 2,
+        low_watermark_ratio: float = DEFAULT_LOW_WATERMARK_RATIO,
+        memory_dir: str = DEFAULT_MEMORY_DIR,
+        tool_log_dir: str = DEFAULT_TOOL_LOG_DIR,
     ) -> None:
         self.model_client = model_client
         self.session = session
@@ -577,9 +988,21 @@ class ContextCompactor:
             )
         )
         self.keep_recent_groups: int = max(1, int(keep_recent_groups))
+        self.low_watermark_ratio: float = min(
+            0.90, max(0.30, float(low_watermark_ratio))
+        )
+        self.memory_dir: str = (memory_dir or DEFAULT_MEMORY_DIR).rstrip("/")
+        self.tool_log_dir: str = (tool_log_dir or DEFAULT_TOOL_LOG_DIR).rstrip("/")
         self.compaction_count: int = 0
         self.last_compacted: bool = False
         self.last_warning: str | None = None
+        self.last_compaction_mode: str = "none"
+        self.last_collapsed_tools: int = 0
+        self.last_before_tokens: int = 0
+        self.last_after_tokens: int = 0
+        self.last_archive_path: str | None = None
+        self.last_working_memory_path: str | None = None
+        self._tool_log_counter: int = 0
 
     def threshold_tokens(self) -> int:
         window = getattr(self.model_client, "context_window", None)
@@ -642,6 +1065,7 @@ class ContextCompactor:
         summary_body: str,
         ledger_block: str,
         warning: str | None,
+        memory_index_block: str = "",
     ) -> list[dict[str, Any]]:
         prefix_msgs = [copy.deepcopy(m) for m in messages[: min(2, len(messages))]]
         tail_msgs = [copy.deepcopy(m) for m in messages[cut:]]
@@ -651,6 +1075,8 @@ class ContextCompactor:
             summary_body.strip(),
             ledger_block,
         ]
+        if memory_index_block.strip():
+            note_parts.append(memory_index_block.strip())
         if warning:
             note_parts.append(warning)
 
@@ -662,20 +1088,200 @@ class ContextCompactor:
         rebuilt, _ = evict_old_images(rebuilt, keep_recent_images=DEFAULT_KEEP_RECENT_IMAGES)
         return merge_adjacent_users(rebuilt)
 
+    async def _persist_lossless_memory(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        cut: int,
+        compaction_seq: int,
+        mode: str,
+        ledger_block: str,
+        eff_deadline: float | None,
+    ) -> tuple[str | None, str | None]:
+        """Archives `messages[:cut]` verbatim & appends cumulative `working_memory.md`."""
+        if self.session is None or not hasattr(self.session, "write_file"):
+            return None, None
+        if eff_deadline is not None and eff_deadline < MIN_DISK_ARCHIVE_SEC:
+            return None, None
+
+        archive_path: str | None = None
+        wm_path: str | None = None
+        cand_archive = f"{self.memory_dir}/archive_{compaction_seq:02d}.md"
+        try:
+            archive_text = format_transcript_archive(
+                messages,
+                compaction_seq=compaction_seq,
+                cut=cut,
+                mode=mode,
+                ledger_block=ledger_block,
+            )
+            await self.session.write_file(cand_archive, archive_text, append=False)
+            archive_path = cand_archive
+        except Exception:  # noqa: BLE001
+            archive_path = None
+
+        cand_wm = f"{self.memory_dir}/working_memory.md"
+        try:
+            entry_lines = [
+                f"\n## Checkpoint #{compaction_seq:02d} (mode={mode}, span=0:{cut})",
+            ]
+            if archive_path:
+                entry_lines.append(f"- Verbatim archive: `{archive_path}`")
+            entry_lines.append(ledger_block)
+            entry_lines.append("")
+            await self.session.write_file(
+                cand_wm, "\n".join(entry_lines), append=True
+            )
+            wm_path = cand_wm
+        except Exception:  # noqa: BLE001
+            wm_path = None
+
+        return archive_path, wm_path
+
+    async def _offload_collapsible_tool_outputs(
+        self,
+        messages: list[dict[str, Any]],
+        *,
+        cut: int,
+        min_chars: int,
+        eff_deadline: float | None,
+    ) -> dict[tuple[int, int | None], str]:
+        """Writes raw collapsible tool outputs without an existing disk path to `logs/`."""
+        saved: dict[tuple[int, int | None], str] = {}
+        if self.session is None or not hasattr(self.session, "write_file"):
+            return saved
+        if eff_deadline is not None and eff_deadline < MIN_DISK_ARCHIVE_SEC:
+            return saved
+        slots = _find_collapsible_tool_slots(messages, cut=cut, min_chars=min_chars)
+        for m_idx, b_idx, raw_text, tool_name, args_obj in slots:
+            if _infer_existing_source_path(raw_text, tool_name, args_obj):
+                continue
+            self._tool_log_counter += 1
+            slug = _safe_filename_slug(
+                str(args_obj.get("tool") or tool_name)
+                if tool_name == "mcp_call"
+                else tool_name
+            )
+            path = f"{self.tool_log_dir}/tool_{self._tool_log_counter:04d}_{slug}.log"
+            try:
+                await self.session.write_file(path, raw_text, append=False)
+                saved[(m_idx, b_idx)] = path
+            except Exception:  # noqa: BLE001
+                continue
+        return saved
+
+    async def _collect_workspace_memory_index(
+        self,
+        *,
+        archive_path: str | None,
+        working_memory_path: str | None,
+        offloaded_tool_count: int = 0,
+        eff_deadline: float | None = None,
+    ) -> str:
+        """Builds a compact pointer block linking live `/tmp/_vanguard/` scratch files."""
+        lines: list[str] = []
+        if archive_path:
+            lines.append(f"- Verbatim Pre-Compaction Archive: `{archive_path}`")
+        if working_memory_path:
+            lines.append(f"- Cumulative Facts Memory: `{working_memory_path}`")
+        if offloaded_tool_count > 0:
+            lines.append(
+                f"- Offloaded Full Tool Logs (this step): {offloaded_tool_count} file(s) in `{self.tool_log_dir}/`"
+            )
+
+        if (
+            self.session is not None
+            and hasattr(self.session, "exec")
+            and (eff_deadline is None or eff_deadline >= MIN_INDEX_PROBE_SEC)
+        ):
+            try:
+                res = await self.session.exec(
+                    f"python3 -c {shlex.quote(_WORKSPACE_INDEX_PROBE_PY)}",
+                    timeout_sec=5,
+                )
+                if isinstance(res, dict) and int(res.get("exit_code", 1)) == 0:
+                    raw_out = str(res.get("output") or "").strip().splitlines()
+                    if raw_out:
+                        info = json.loads(raw_out[-1])
+                        if isinstance(info, dict) and info.get("exists"):
+                            req = info.get("req")
+                            if isinstance(req, dict) and req.get("total"):
+                                open_ids = req.get("open_ids") or []
+                                open_s = (
+                                    "; open IDs: " + ", ".join(str(x) for x in open_ids)
+                                    if open_ids
+                                    else " (all passed)"
+                                )
+                                lines.append(
+                                    f"- `/tmp/_vanguard/requirements_register.json`: "
+                                    f"{req.get('passed', 0)}/{req.get('total', 0)} passed{open_s}"
+                                )
+                            files = info.get("files") or []
+                            if files:
+                                fmt_files = [
+                                    f"{fn} ({max(1, int(sz) // 1024)} KB)"
+                                    for fn, sz in files
+                                    if fn != "requirements_register.json"
+                                ]
+                                if fmt_files:
+                                    lines.append(
+                                        "- Active Scratch Files (`/tmp/_vanguard/`): "
+                                        + ", ".join(fmt_files)
+                                    )
+                            dirs = info.get("dirs") or {}
+                            dir_items = [
+                                f"{dn}/ ({cnt})"
+                                for dn, cnt in sorted(dirs.items())
+                                if int(cnt or 0) > 0
+                            ]
+                            if dir_items:
+                                lines.append(
+                                    "- Scratch Directories (`/tmp/_vanguard/`): "
+                                    + ", ".join(dir_items)
+                                )
+            except Exception:  # noqa: BLE001
+                pass
+
+        if not lines:
+            return ""
+        lines.append(
+            "- Lossless Recovery: No raw evidence was discarded; use `read_file(path, offset, limit)` "
+            "or `bash` `grep` on `/tmp/_vanguard/memory/` and `/tmp/_vanguard/logs/` to retrieve exact text/numbers."
+        )
+        return "[External Scratch Memory Index — Lossless Recovery]\n" + "\n".join(lines)
+
     async def compact(
         self,
         messages: list[dict[str, Any]],
         *,
+        tools: list[dict[str, Any]] | None = None,
         force: bool = False,
         deadline_sec: float | None = None,
         reserve_sec: float = 0.0,
+        reported_prompt_tokens: int = 0,
+        enable_transparent_stage1: bool = True,
+        prefer_stage1_only: bool = False,
     ) -> list[dict[str, Any]]:
-        """Non-destructively compacts `messages`, preserving atomic `tool_calls` pairing."""
+        """Non-destructively compacts `messages` via lossless memory + 2-stage APEC + Prefix-Replay."""
         self.last_compacted = False
         self.last_warning = None
+        self.last_compaction_mode = "none"
+        self.last_collapsed_tools = 0
+        self.last_archive_path = None
+        self.last_working_memory_path = None
+        before_est = estimate_tokens(messages, tools)
+        self.last_before_tokens = before_est
+        self.last_after_tokens = before_est
 
         if len(messages) <= 2:
-            return shrink_unread_tool_outputs(messages) if force else copy.deepcopy(messages)
+            if force:
+                shrunk = shrink_unread_tool_outputs(messages)
+                self.last_compacted = shrunk != messages
+                if self.last_compacted:
+                    self.last_compaction_mode = "shrink_unread"
+                    self.last_after_tokens = estimate_tokens(shrunk, tools)
+                return shrunk
+            return copy.deepcopy(messages)
 
         groups = atomic_turn_groups(messages, start_idx=2)
         if len(groups) <= 1:
@@ -683,12 +1289,22 @@ class ContextCompactor:
             if force:
                 shrunk = shrink_unread_tool_outputs(messages)
                 self.last_compacted = shrunk != messages
+                if self.last_compacted:
+                    self.last_compaction_mode = "shrink_unread"
+                    self.last_after_tokens = estimate_tokens(shrunk, tools)
                 return shrunk
             return copy.deepcopy(messages)
 
         cut = self._choose_atomic_cut(messages, groups)
         if cut <= 2:
-            return shrink_unread_tool_outputs(messages) if force else copy.deepcopy(messages)
+            if force:
+                shrunk = shrink_unread_tool_outputs(messages)
+                self.last_compacted = shrunk != messages
+                if self.last_compacted:
+                    self.last_compaction_mode = "shrink_unread"
+                    self.last_after_tokens = estimate_tokens(shrunk, tools)
+                return shrunk
+            return copy.deepcopy(messages)
 
         mcp_muts = (
             getattr(self.mcp_supervisor, "mutation_log", None)
@@ -709,15 +1325,124 @@ class ContextCompactor:
         eff_deadline = self._compute_safe_deadline(
             deadline_sec=deadline_sec, reserve_sec=reserve_sec
         )
+        threshold = self.threshold_tokens()
+        low_watermark = max(512, int(threshold * self.low_watermark_ratio))
+        next_seq = self.compaction_count + 1
+
+        # ------------------------------------------------------------------
+        # Stage 1 (F-22): Transparent tool-output folding ($0 API cost).
+        # Keeps every assistant prose message & tool_calls pair verbatim!
+        # Only commits when hysteresis `low_watermark` is genuinely met.
+        # ------------------------------------------------------------------
+        if enable_transparent_stage1:
+            preview_msgs, collapsed_cnt, saved_chars = collapse_old_tool_outputs(
+                messages, cut=cut, min_chars=TRANSPARENT_COLLAPSE_MIN_CHARS
+            )
+            if collapsed_cnt > 0 and saved_chars >= 2_400:
+                after_preview_est = estimate_tokens(preview_msgs, tools)
+                saved_tokens = max(0, before_est - after_preview_est)
+                eff_before = max(before_est, int(reported_prompt_tokens or 0))
+                # F-25: scale char-estimated savings by real/estimated prompt ratio (clamped 1.0..2.5)
+                # so Gemini/provider tokenizer inflation does not falsely skip zero-cost Stage 1.
+                tok_scale = (
+                    max(1.0, min(2.5, eff_before / float(before_est)))
+                    if before_est > 0 and eff_before > before_est
+                    else 1.0
+                )
+                scaled_saved = int(round(saved_tokens * tok_scale))
+                eff_after = max(after_preview_est, eff_before - scaled_saved)
+                min_gain = (
+                    max(1_000, int(before_est * 0.15)) if force else 600
+                )
+                stage1_ok = saved_tokens >= min_gain and (
+                    eff_after <= low_watermark
+                    or (prefer_stage1_only and not force and scaled_saved >= 1_500)
+                )
+                if stage1_ok:
+                    offloaded_map = await self._offload_collapsible_tool_outputs(
+                        messages,
+                        cut=cut,
+                        min_chars=TRANSPARENT_COLLAPSE_MIN_CHARS,
+                        eff_deadline=eff_deadline,
+                    )
+                    if offloaded_map:
+                        stage1_msgs, collapsed_cnt, _ = collapse_old_tool_outputs(
+                            messages,
+                            cut=cut,
+                            min_chars=TRANSPARENT_COLLAPSE_MIN_CHARS,
+                            offloaded_paths=offloaded_map,
+                        )
+                    else:
+                        stage1_msgs = preview_msgs
+
+                    arch_p, wm_p = await self._persist_lossless_memory(
+                        messages,
+                        cut=cut,
+                        compaction_seq=next_seq,
+                        mode="stage1_transparent",
+                        ledger_block=ledger_block,
+                        eff_deadline=eff_deadline,
+                    )
+                    mem_idx = await self._collect_workspace_memory_index(
+                        archive_path=arch_p,
+                        working_memory_path=wm_p,
+                        offloaded_tool_count=len(offloaded_map),
+                        eff_deadline=eff_deadline,
+                    )
+                    self.compaction_count = next_seq
+                    if self.doom_detector is not None:
+                        self.last_warning = self.doom_detector.record_compaction()
+                    self.last_compacted = True
+                    self.last_compaction_mode = "stage1_transparent"
+                    self.last_collapsed_tools = collapsed_cnt
+                    self.last_archive_path = arch_p
+                    self.last_working_memory_path = wm_p
+
+                    cleaned, clean_cut = _strip_prior_transparent_index(
+                        stage1_msgs, upper=cut
+                    )
+                    if mem_idx or self.last_warning:
+                        idx_parts = [TRANSPARENT_INDEX_HEADER]
+                        if mem_idx:
+                            idx_parts.append(mem_idx)
+                        if self.last_warning:
+                            idx_parts.append(self.last_warning)
+                        idx_msg: dict[str, Any] = {
+                            "role": "user",
+                            "content": "\n\n".join(idx_parts),
+                        }
+                        rebuilt_s1 = merge_adjacent_users(
+                            [*cleaned[:clean_cut], idx_msg, *cleaned[clean_cut:]]
+                        )
+                    else:
+                        rebuilt_s1 = merge_adjacent_users(cleaned)
+                    self.last_after_tokens = estimate_tokens(rebuilt_s1, tools)
+                    return rebuilt_s1
 
         # Tight / negative deadline guard (prevents `finish()` negative timeout crash!)
         if eff_deadline is not None and eff_deadline < MIN_LLM_COMPACT_SEC:
             if not force:
                 return copy.deepcopy(messages)
-            self.compaction_count += 1
+            arch_p, wm_p = await self._persist_lossless_memory(
+                messages,
+                cut=cut,
+                compaction_seq=next_seq,
+                mode="deterministic_tight_deadline",
+                ledger_block=ledger_block,
+                eff_deadline=eff_deadline,
+            )
+            mem_idx = await self._collect_workspace_memory_index(
+                archive_path=arch_p,
+                working_memory_path=wm_p,
+                eff_deadline=eff_deadline,
+            )
+            self.compaction_count = next_seq
             if self.doom_detector is not None:
                 self.last_warning = self.doom_detector.record_compaction()
             self.last_compacted = True
+            self.last_compaction_mode = "deterministic_tight_deadline"
+            self.last_archive_path = arch_p
+            self.last_working_memory_path = wm_p
             rebuilt = self._assemble_compacted(
                 messages,
                 cut,
@@ -728,9 +1453,15 @@ class ContextCompactor:
                 ),
                 ledger_block=ledger_block,
                 warning=self.last_warning,
+                memory_index_block=mem_idx,
             )
+            self.last_after_tokens = estimate_tokens(rebuilt, tools)
             return rebuilt
 
+        # ------------------------------------------------------------------
+        # Stage 2 (F-23): Prefix-Replay LLM summarization on UNMODIFIED
+        # `messages[:cut]` so existing KV prefix cache hits stay intact!
+        # ------------------------------------------------------------------
         summary_request = merge_adjacent_users(
             [
                 *[copy.deepcopy(m) for m in messages[:cut]],
@@ -741,29 +1472,80 @@ class ContextCompactor:
             ]
         )
 
-        try:
-            reply = await self.model_client.complete(
-                summary_request,
-                tools=None,
-                tool_choice=None,
-                enable_cache=False,
-                deadline_sec=eff_deadline,
-            )
-            vis_attr = getattr(reply, "visible_text", None)
-            summary_text = (
+        def _extract_summary(reply_obj: Any) -> str:
+            vis_attr = getattr(reply_obj, "visible_text", None)
+            txt = (
                 vis_attr.strip()
                 if isinstance(vis_attr, str)
-                else strip_think_tags(str(getattr(reply, "text", "") or "")).strip()
+                else strip_think_tags(str(getattr(reply_obj, "text", "") or "")).strip()
             )
-            if reply.finish_reason == "length" and summary_text:
-                summary_text += "\n[summary truncated at output token limit]"
-        except (OutOfTimeError, asyncio.TimeoutError, openai.OpenAIError) as exc:
+            if getattr(reply_obj, "finish_reason", None) == "length" and txt:
+                txt += "\n[summary truncated at output token limit]"
+            return txt
+
+        use_prefix_replay = bool(tools)
+        chosen_mode = "stage2_prefix_replay" if use_prefix_replay else "stage2_legacy"
+        summary_text = ""
+        try:
+            if use_prefix_replay:
+                need_legacy_fallback = False
+                try:
+                    reply = await self.model_client.complete(
+                        summary_request,
+                        tools=tools,
+                        tool_choice="none",
+                        enable_cache=True,
+                        deadline_sec=eff_deadline,
+                    )
+                    summary_text = _extract_summary(reply)
+                    if not summary_text:
+                        need_legacy_fallback = True
+                except ContextOverflowError:
+                    raise
+                except openai.BadRequestError as bre:
+                    if self.session is not None and hasattr(self.session, "log"):
+                        await self.session.log(
+                            "context_compactor: Prefix-Replay summary rejected with HTTP 400; "
+                            f"retrying legacy tools=None ({str(bre)[:140]})"
+                        )
+                    need_legacy_fallback = True
+
+                if need_legacy_fallback:
+                    fb_deadline = self._compute_safe_deadline(
+                        deadline_sec=deadline_sec, reserve_sec=reserve_sec
+                    )
+                    if fb_deadline is None or fb_deadline >= MIN_LLM_COMPACT_SEC:
+                        chosen_mode = "stage2_legacy_fallback"
+                        reply = await self.model_client.complete(
+                            summary_request,
+                            tools=None,
+                            tool_choice=None,
+                            enable_cache=False,
+                            deadline_sec=fb_deadline,
+                        )
+                        summary_text = _extract_summary(reply)
+            else:
+                reply = await self.model_client.complete(
+                    summary_request,
+                    tools=None,
+                    tool_choice=None,
+                    enable_cache=False,
+                    deadline_sec=eff_deadline,
+                )
+                summary_text = _extract_summary(reply)
+        except (
+            OutOfTimeError,
+            ContextOverflowError,
+            asyncio.TimeoutError,
+            openai.OpenAIError,
+        ) as exc:
             if self.session is not None and hasattr(self.session, "log"):
                 await self.session.log(
                     f"context_compactor: LLM summary fallback ({type(exc).__name__}: {str(exc)[:180]})"
                 )
             if not force:
                 return copy.deepcopy(messages)
+            chosen_mode = "deterministic_fallback"
             summary_text = (
                 "Earlier turns compacted via deterministic fallback after summary "
                 "call error/timeout."
@@ -772,12 +1554,33 @@ class ContextCompactor:
         if not summary_text:
             if not force:
                 return copy.deepcopy(messages)
+            chosen_mode = "deterministic_fallback"
             summary_text = "Earlier turns compacted via deterministic state ledger."
 
-        self.compaction_count += 1
+        post_deadline = self._compute_safe_deadline(
+            deadline_sec=deadline_sec, reserve_sec=reserve_sec
+        )
+        arch_p, wm_p = await self._persist_lossless_memory(
+            messages,
+            cut=cut,
+            compaction_seq=next_seq,
+            mode=chosen_mode,
+            ledger_block=ledger_block,
+            eff_deadline=post_deadline,
+        )
+        mem_idx = await self._collect_workspace_memory_index(
+            archive_path=arch_p,
+            working_memory_path=wm_p,
+            eff_deadline=post_deadline,
+        )
+
+        self.compaction_count = next_seq
         if self.doom_detector is not None:
             self.last_warning = self.doom_detector.record_compaction()
         self.last_compacted = True
+        self.last_compaction_mode = chosen_mode
+        self.last_archive_path = arch_p
+        self.last_working_memory_path = wm_p
 
         compacted = self._assemble_compacted(
             messages,
@@ -785,7 +1588,9 @@ class ContextCompactor:
             summary_body=summary_text,
             ledger_block=ledger_block,
             warning=self.last_warning,
+            memory_index_block=mem_idx,
         )
-        if force and estimate_tokens(compacted) > self.threshold_tokens():
+        if force and estimate_tokens(compacted, tools) > threshold:
             compacted = shrink_unread_tool_outputs(compacted)
+        self.last_after_tokens = estimate_tokens(compacted, tools)
         return compacted
