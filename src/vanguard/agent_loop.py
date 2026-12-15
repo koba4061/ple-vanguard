@@ -31,10 +31,12 @@ import openai
 from .challenger import VeriHarnessChallenger
 from .container_audit import AuditReport, run_container_audit
 from .context_compactor import (
+    DEFAULT_DEAD_LIST_PATH,
     DEFAULT_IMAGE_EVICT_TRIGGER,
     DEFAULT_KEEP_RECENT_IMAGES,
     ContextCompactor,
     DoomLoopDetector,
+    SemanticPlateauDetector,
     evict_old_images,
     merge_adjacent_users,
 )
@@ -69,6 +71,7 @@ from .prompts import (
     WRAP_UP_PROMPT,
     build_challenger_feedback_message,
     build_initial_user_message,
+    build_midrun_challenger_feedback_message,
     build_world_mcp_breadth_nudge,
 )
 from .protocol_bridge import (
@@ -133,12 +136,12 @@ _GENERATOR_SCRIPT_NAME_RE = re.compile(
     re.IGNORECASE,
 )
 _EMERGENCY_ALLOWED_SCRATCH_SCRIPT_RE = re.compile(
-    r"(?:generate|deliverable|build|package|export|render|fix|patch|update|final|submit|verify|audit|reconcile|sync|solution|zip|write_out|produce)",
+    r"(?:generate|deliverable|build|package|export|render|solve_state|fix|patch|update|final|submit|verify|audit|reconcile|sync|solution|zip|write_out|produce)",
     re.IGNORECASE,
 )
 _DELIVERABLE_WRITE_SIGNAL_RE = re.compile(
     r"(?:output|submission|deliverables|zipfile|\.save\s*\(|shutil\.(?:copy|move)|"
-    r"os\.replace|generate_|build_|package_|write_deliverable|solution\.py|model\.ifc|"
+    r"os\.replace|generate_|render_|build_|package_|write_deliverable|solution\.py|model\.ifc|"
     r"_rev[A-Z0-9]|/app/files)",
     re.IGNORECASE,
 )
@@ -334,9 +337,11 @@ class VanguardAgent:
         max_task_cost_usd: float | None = None,
         enable_baseline_snapshot: bool | None = None,
         enable_auto_audit: bool | None = None,
+        enable_midrun_challenger: bool | None = None,
         adaptive_effort: bool | None = None,
         max_mcp_gate_blocks: int | None = None,
         scratch_root: str | None = None,
+        plateau_detector: SemanticPlateauDetector | None = None,
     ) -> None:
         self.session = session
         self.model_client = model_client or ModelClient(session=session)
@@ -518,6 +523,22 @@ class VanguardAgent:
         self.verified_snapshot_revision: int = 0
         self._initial_tools_digest: str | None = None
         self._post_wrapup_verified: bool = False
+        self.enable_midrun_challenger: bool = (
+            bool(enable_midrun_challenger)
+            if enable_midrun_challenger is not None
+            else os.environ.get("ENABLE_MIDRUN_CHALLENGER", "1").strip().lower()
+            not in ("0", "false", "no")
+        )
+        self.plateau_detector: SemanticPlateauDetector = (
+            plateau_detector
+            if plateau_detector is not None
+            else SemanticPlateauDetector(
+                dead_list_path=f"{self.scratch_root}/memory/dead_list.md"
+            )
+        )
+        self._pending_plateau_warnings: list[str] = []
+        self._midrun_challenger_done: bool = False
+        self._midrun_challenger_invoked_turn: int | None = None
 
     @property
     def has_mcp_tools(self) -> bool:
@@ -1282,8 +1303,15 @@ class VanguardAgent:
                 and self._in_emergency_packaging
                 and is_scratch_write
                 and target_norm.endswith(".py")
-                and not _EMERGENCY_ALLOWED_SCRATCH_SCRIPT_RE.search(os.path.basename(target_norm))
-                and (self._emergency_turns_remaining <= 2 or has_crit_audit)
+                and (
+                    not _EMERGENCY_ALLOWED_SCRATCH_SCRIPT_RE.search(os.path.basename(target_norm))
+                    or (
+                        target_norm not in self._scratch_py_sizes
+                        and not _GENERATOR_SCRIPT_NAME_RE.search(os.path.basename(target_norm))
+                        and "solve_state" not in os.path.basename(target_norm).lower()
+                    )
+                )
+                and (self._emergency_turns_remaining <= 3 or has_crit_audit)
             ):
                 gen_hint = self._last_written_generator_script or f"{self.scratch_root}/generate_deliverables.py"
                 output = (
@@ -1308,6 +1336,21 @@ class VanguardAgent:
                 ):
                     self._last_written_generator_script = target_p
                     self._last_written_generator_executed = False
+                if (
+                    not self._in_emergency_packaging
+                    and is_scratch_write
+                    and target_norm.endswith(".py")
+                    and not bool(args.get("append", False))
+                ):
+                    write_failed = isinstance(output, str) and output.lstrip().lower().startswith("error:")
+                    plateau_warn = self.plateau_detector.record_script_mutation(
+                        target_norm,
+                        tool_name=name,
+                        is_error=write_failed,
+                    )
+                    if plateau_warn:
+                        self._pending_plateau_warnings.append(plateau_warn)
+                        self._needs_high_effort_next = True
                 if (
                     name == "write_file"
                     and is_scratch_write
@@ -1551,6 +1594,9 @@ class VanguardAgent:
                     warnings.append(w)
 
         await _flush_batch()
+        if self._pending_plateau_warnings:
+            warnings.extend(self._pending_plateau_warnings)
+            self._pending_plateau_warnings.clear()
         return tool_messages, warnings
 
     async def _complete_with_overflow_recovery(
@@ -1680,6 +1726,14 @@ class VanguardAgent:
             self.verified_deliverable_paths = valid_paths
             self._hard_deliverable_lock_active = False
             self._locked_turns_without_deliverable = 0
+            if not self._in_emergency_packaging:
+                audit_plateau = self.plateau_detector.record_audit_snapshot(
+                    critical_errors=report.critical_errors or [],
+                    warnings=report.warnings or [],
+                )
+                if audit_plateau:
+                    self._pending_plateau_warnings.append(audit_plateau)
+                    self._needs_high_effort_next = True
             return True
         return False
 
@@ -1924,6 +1978,128 @@ class VanguardAgent:
                 [*messages, {"role": "user", "content": DELIVERABLE_CHECKPOINT_NUDGE}]
             )
 
+        return messages
+
+    async def _maybe_run_midrun_challenger(
+        self, turn_idx: int, messages: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Runs a single isolated Mid-Run 2-Story X-Ray Challenger BEFORE budget cap hits.
+
+        Preserves 100% of the main loop's KV prefix cache (Challenger uses a fresh
+        `enable_cache=False` context, and any findings are appended strictly at the tail).
+        """
+        if (
+            not self.enable_midrun_challenger
+            or self.verify_max_rounds <= 0
+            or not self.enable_auto_audit
+            or self.baseline_snapshot is None
+            or self._midrun_challenger_done
+            or self._in_emergency_packaging
+        ):
+            return messages
+
+        has_concrete_work = self.has_valid_deliverable or (
+            self.plateau_detector.has_escalated and self.mutated_workspace
+        )
+        if not has_concrete_work:
+            return messages
+
+        rem = self.session.time_left()
+        min_rem = max(self.finish_margin_sec + 120.0, self.challenger.min_time_left_sec)
+        if rem is not None and rem <= min_rem:
+            return messages
+
+        turn_num = turn_idx + 1
+        should_fire = False
+        trigger_reason = ""
+        if self.max_task_cost_usd >= 0.50:
+            cost_frac = self.session.estimated_cost_usd / self.max_task_cost_usd
+            if cost_frac >= 0.78:
+                # Too close to 85% emergency wrap-up; leave remaining budget for packaging.
+                return messages
+            if self.plateau_detector.has_escalated and cost_frac >= 0.35:
+                should_fire = True
+                trigger_reason = f"plateau_escalated+cost={cost_frac:.0%}"
+            elif self.has_valid_deliverable and cost_frac >= 0.52 and turn_num >= 6:
+                should_fire = True
+                trigger_reason = f"midrun_budget={cost_frac:.0%}"
+        else:
+            if self.plateau_detector.has_escalated and turn_num >= 12:
+                should_fire = True
+                trigger_reason = f"plateau_escalated+turn={turn_num}"
+            elif self.has_valid_deliverable and turn_num >= 28:
+                should_fire = True
+                trigger_reason = f"midrun_turn={turn_num}"
+
+        if not should_fire:
+            return messages
+
+        self._midrun_challenger_done = True
+        self._midrun_challenger_invoked_turn = turn_num
+
+        audit_rep: AuditReport | None = self._last_quick_audit_report
+        try:
+            audit_rep = await self._run_audit_gate(render_visuals=False)
+            self._last_quick_audit_report = audit_rep
+            self._update_deliverable_flags_from_report(audit_rep)
+        except Cancelled:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+
+        candidate_ctx = (
+            self._pending_committed_summary
+            or self.session.draft_final_message
+            or (
+                f"Mid-run checkpoint at Turn {turn_num} "
+                f"(deliverable_revision=v{self._deliverable_revision}, "
+                f"paths={', '.join(self.verified_deliverable_paths[:4]) or 'in-progress'})."
+            )
+        )
+        await self.session.log(
+            f"agent_loop: invoking Mid-Run 2-Story X-Ray Challenger at turn {turn_num} "
+            f"({trigger_reason}, cost=${self.session.estimated_cost_usd:.4f}, "
+            f"rev=v{self._deliverable_revision})"
+        )
+        try:
+            verdict = await self.challenger.verify(
+                instruction=self.session.instruction,
+                candidate_summary=candidate_ctx,
+                audit_report=audit_rep,
+                workdir=self.session.workdir,
+                time_left_sec=self.session.time_left(),
+                mcp_directory_summary=self.mcp_supervisor.challenger_telemetry_summary(),
+                has_mcp=self.mcp_supervisor.has_tools,
+                mode="midrun",
+                max_turns_override=3,
+            )
+        except TypeError:
+            verdict = await self.challenger.verify(
+                instruction=self.session.instruction,
+                candidate_summary=candidate_ctx,
+                audit_report=audit_rep,
+                workdir=self.session.workdir,
+                time_left_sec=self.session.time_left(),
+                mcp_directory_summary=self.mcp_supervisor.challenger_telemetry_summary(),
+                has_mcp=self.mcp_supervisor.has_tools,
+            )
+        except Cancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            await self.session.log(
+                f"agent_loop: Mid-Run 2-Story X-Ray Challenger failed safely ({exc}); continuing main loop"
+            )
+            return messages
+
+        await self.session.log(
+            f"agent_loop: Mid-Run 2-Story X-Ray Challenger completed "
+            f"(passed={verdict.passed}, skipped={verdict.skipped}, issues={len(verdict.issues)})"
+        )
+        if not verdict.passed and not verdict.skipped and verdict.issues:
+            self._needs_high_effort_next = True
+            self._pending_plateau_warnings.clear()
+            fb = build_midrun_challenger_feedback_message(verdict.issues, verdict.summary)
+            return merge_adjacent_users([*messages, {"role": "user", "content": fb}])
         return messages
 
     async def _wrap_up_before_deadline(
@@ -2671,7 +2847,9 @@ class VanguardAgent:
                 return await self._wrap_up_before_deadline(messages, tools=tools)
 
             self.doom_detector.advance_turn()
+            self.plateau_detector.advance_turn(self._current_turn)
             messages = await self._maybe_inject_deliverable_checkpoint(_turn, messages)
+            messages = await self._maybe_run_midrun_challenger(_turn, messages)
 
             if self.compactor.should_compact(
                 messages,

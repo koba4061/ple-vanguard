@@ -24,7 +24,7 @@ from typing import Any, Callable
 
 from .container_audit import AuditReport
 from .model_client import coerce_tool_args
-from .prompts import CHALLENGER_SYSTEM_PROMPT
+from .prompts import CHALLENGER_SYSTEM_PROMPT, MIDRUN_XRAY_CHALLENGER_SYSTEM_PROMPT
 
 
 @dataclass
@@ -471,14 +471,18 @@ def _build_challenger_initial_prompt(
     mcp_directory_summary: str = "",
     *,
     blind_mode: bool = False,
+    mode: str = "final",
 ) -> str:
     sections: list[str] = [
         "<audit_context>\n"
+        f"audit_mode: {mode}\n"
         f"working_directory: {workdir}\n"
         "scratch_directory: /tmp/_vanguard\n"
         "tracking_files_to_check:\n"
         "  - /tmp/_vanguard/requirements_register.json\n"
         "  - /tmp/_vanguard/corpus_triage.json\n"
+        "  - /tmp/_vanguard/design_state.json\n"
+        "  - /tmp/_vanguard/memory/dead_list.md\n"
         "</audit_context>"
     ]
 
@@ -528,14 +532,24 @@ def _build_challenger_initial_prompt(
             "</primary_agent_candidate_summary>"
         )
 
-    sections.append(
-        "Execute the 6-Pillar Interrogation Protocol now using your verification tools "
-        "(read `/tmp/_vanguard/requirements_register.json`, perform targeted independent "
-        "Python recomputation of core engineering quantities & unit conversions via "
-        "`bash_readonly_check`, verify governing clauses vs superseded revisions, check "
-        "World MCP read-back if applicable, inspect `/tmp/_vanguard/renders/*.png` if present, "
-        "and confirm single unambiguous conclusion), then conclude with `VERDICT: PASS` or `VERDICT: FIX_REQUIRED`."
-    )
+    if mode == "midrun":
+        sections.append(
+            "Execute the Mid-Run 3-Point 2-Story X-Ray Audit NOW (1-2 fast tool turns max): "
+            "run ONE concise `bash_readonly_check` Python falsification script checking `/tmp/_vanguard/design_state.json`, "
+            "`/tmp/_vanguard/requirements_register.json`, `/tmp/_vanguard/corpus_triage.json`, and current `output/` "
+            "deliverables for ANY $G=0$ hard-constraint cliff, overdetermined assumption/order trap, T1-T9 benchmark trap, "
+            "or unoptimized baseline ($O'=0$), then emit `VERDICT: PASS` or `VERDICT: FIX_REQUIRED` with at most 4 "
+            "highest-leverage structural issues."
+        )
+    else:
+        sections.append(
+            "Execute the 6-Pillar Interrogation Protocol now using your verification tools "
+            "(read `/tmp/_vanguard/requirements_register.json`, perform targeted independent "
+            "Python recomputation of core engineering quantities & unit conversions via "
+            "`bash_readonly_check`, verify governing clauses vs superseded revisions, check "
+            "World MCP read-back if applicable, inspect `/tmp/_vanguard/renders/*.png` if present, "
+            "and confirm single unambiguous conclusion), then conclude with `VERDICT: PASS` or `VERDICT: FIX_REQUIRED`."
+        )
     return "\n\n".join(sections)
 
 
@@ -694,12 +708,20 @@ class VeriHarnessChallenger:
         has_mcp: bool | None = None,
         complete_fn: Callable[..., Any] | None = None,
         tool_runner_fn: Callable[[str, dict[str, Any]], Any] | None = None,
+        mode: str = "final",
+        max_turns_override: int | None = None,
     ) -> ChallengerVerdict:
         """Run a completely fresh-context verification & targeted recomputation pass."""
         active_complete = complete_fn or self.complete_fn
         active_runner = tool_runner_fn or self.tool_runner_fn
         report = _coerce_audit_report(audit_report)
         audit_crit = list(report.critical_errors) if report is not None else []
+        audit_mode = "midrun" if str(mode or "").strip().lower() == "midrun" else "final"
+        effective_max_turns = (
+            max(1, min(self.max_turns, int(max_turns_override)))
+            if max_turns_override is not None
+            else self.max_turns
+        )
 
         now = time.monotonic()
         if time_left_sec is not None:
@@ -731,7 +753,9 @@ class VeriHarnessChallenger:
                 summary="Challenger skipped: no complete_fn provided.",
             )
 
-        use_blind = bool(self.blind_first_step and active_runner is not None)
+        use_blind = bool(
+            self.blind_first_step and active_runner is not None and audit_mode != "midrun"
+        )
         use_req_tool = bool(
             (self.require_tool_verification or self.strict_require_bash_check)
             and active_runner is not None
@@ -742,8 +766,13 @@ class VeriHarnessChallenger:
         premature_pass_rejected_once = False
 
         # Completely fresh isolated conversation history (never inherits worker history!)
+        sys_prompt = (
+            MIDRUN_XRAY_CHALLENGER_SYSTEM_PROMPT
+            if audit_mode == "midrun"
+            else CHALLENGER_SYSTEM_PROMPT
+        )
         fresh_messages: list[dict[str, Any]] = [
-            {"role": "system", "content": CHALLENGER_SYSTEM_PROMPT},
+            {"role": "system", "content": sys_prompt},
             {
                 "role": "user",
                 "content": _build_challenger_initial_prompt(
@@ -753,6 +782,7 @@ class VeriHarnessChallenger:
                     workdir=workdir,
                     mcp_directory_summary=mcp_directory_summary,
                     blind_mode=use_blind,
+                    mode=audit_mode,
                 ),
             },
         ]
@@ -761,7 +791,7 @@ class VeriHarnessChallenger:
         synthesis_retried = False
         force_synthesis_now = False
 
-        for turn in range(self.max_turns + 3):
+        for turn in range(effective_max_turns + 3):
             if effective_deadline is not None and time.monotonic() >= effective_deadline:
                 return ChallengerVerdict(
                     passed=False,
@@ -770,7 +800,9 @@ class VeriHarnessChallenger:
                     summary="Challenger deadline reached during verification; refusing to treat timeout as PASS.",
                 )
 
-            is_final_synthesis_turn = force_synthesis_now or (turn >= self.max_turns + (1 if premature_pass_rejected_once else 0))
+            is_final_synthesis_turn = force_synthesis_now or (
+                turn >= effective_max_turns + (1 if premature_pass_rejected_once else 0)
+            )
             if is_final_synthesis_turn:
                 reveal_extra = ""
                 if not candidate_revealed:

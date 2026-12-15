@@ -9,7 +9,12 @@ from . import eng_standards_50
 from .agent_loop import VanguardAgent, safe_edit_file, solve
 from .challenger import ChallengerVerdict, VeriHarnessChallenger
 from .container_audit import AuditReport, audit_directory_local, run_container_audit
-from .context_compactor import ContextCompactor, DoomLoopDetector, evict_old_images
+from .context_compactor import (
+    ContextCompactor,
+    DoomLoopDetector,
+    SemanticPlateauDetector,
+    evict_old_images,
+)
 from .drawing_tiler import (
     TileSpec,
     compute_streaming_tile_grid,
@@ -67,6 +72,7 @@ __all__ = [
     "ModelClient",
     "ModelProfile",
     "NamespaceState",
+    "SemanticPlateauDetector",
     "Session",
     "StreamReply",
     "TileSpec",

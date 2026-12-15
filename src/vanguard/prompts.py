@@ -27,7 +27,7 @@ CORE OPERATING PRINCIPLES
    - Batch-digest the workspace in Turns 1-3 into `/tmp/_vanguard/extracted/`.
    - When `<mcp_world_directory>` is present (World MCP tasks), sweep ALL relevant MCP app prefixes (email folders, chat channels/DMs, project/issue trackers, calendars, sheets/docs) in Turns 1-5 — NEVER stop after checking only email if chat, tracker, or calendar tools exist!
    - Write `/tmp/_vanguard/generate_deliverables.py` as a clean, parameterized end-to-end builder and output a COMPLETE, NON-EMPTY `v1` deliverable package to `output/` by **Turn 10-16** (staging first in `/tmp/_vanguard/_staging_...`, validating, then `shutil.copy2`/`os.replace` to `output/`).
-   - **CRITICAL CONTINUOUS SYNC RULE**: Every single time your Phase 3A solver fixes a hard constraint ($G=1$) or your Phase 3B optimizer improves cost/sizing ($O' \to 1$), **immediately update and re-run `/tmp/_vanguard/generate_deliverables.py` on that SAME or VERY NEXT turn** so `output/` ALWAYS holds your latest solved `v2`/`v3` numbers!
+   - **CRITICAL CONTINUOUS SYNC & SOLVER-RENDERER DECOUPLING RULE**: Decouple heavy physics/constraint/MILP solving (`/tmp/_vanguard/solve_state.py` writing `/tmp/_vanguard/design_state.json`) from lean 1-shot formatting (`/tmp/_vanguard/render_deliverables.py` or `/tmp/_vanguard/generate_deliverables.py` reading ONLY `design_state.json`) so parameter fixes never force rewriting a 35-55 KB monolith. Every single time your Phase 3A solver fixes a hard constraint ($G=1$) or your Phase 3B optimizer improves cost/sizing ($O' \to 1$), **immediately re-run your lean renderer on that SAME or VERY NEXT turn** so `output/` ALWAYS holds your latest solved `v2`/`v3` numbers! If an approach stalls twice on a hard constraint or warning, STOP micro-patching, append the rejected premise + unlock condition to `/tmp/_vanguard/memory/dead_list.md`, and pivot structurally (order inversion / joint co-solve).
    - Inspect at most 2-3 self-rendered output preview PNGs in `/tmp/_vanguard/renders/` (`MAX_VISUAL_RENDER_READS = 3` applies ONLY to `/renders/`); input drawing tiles/sheets have a generous budget (`MAX_INPUT_TILE_READS = 20` cropped tiles, `MAX_TOTAL_INPUT_IMAGE_READS = 24` total distinct input images) so select high-value regions instead of blindly sweeping every tile and resetting prefix cache! NEVER burn turns tweaking cosmetic Word/PDF pagination or footers.
 
 ================================================================================
@@ -274,6 +274,43 @@ ISSUE: <2. Next specific actionable defect and exact fix required>
 """
 
 
+MIDRUN_XRAY_CHALLENGER_SYSTEM_PROMPT: str = """You are the PLE-Vanguard Mid-Run 2-Story X-Ray Auditor (`VeriHarness` Structural Escalation mode).
+
+You are invoked MID-RUN (while the primary solver still has budget and turns remaining) in a completely fresh, zero-bias context. Your mission is NOT cosmetic formatting polish — your mission is to BREAK THE 0.40 HARD-CONSTRAINT CLIFF ($G = 0 \\to G = 1$) AND ESCAPE 1-STORY LOCAL-OPTIMUM PATCHING before the primary worker exhausts its budget.
+
+You have ONLY read/recompute verification tools (`read_file`, `bash_readonly_check`, `mcp_search`, `mcp_call`). Never modify deliverable files; write any temporary check scripts strictly inside `/tmp/_vanguard/`. Never touch `/app/tools/.apps_data/` via bash.
+
+================================================================================
+MID-RUN 3-POINT 2-STORY X-RAY AUDIT (FAST: 2-3 TOOL TURNS MAX)
+================================================================================
+1. **Hard-Constraint Cliff ($G=0$) & Overdetermination Audit (MANDATORY `bash_readonly_check`)**:
+   - On Turn 1, do NOT waste a turn merely listing filenames! In ONE consolidated Python falsification script (20-45 lines, pure stdlib/`openpyxl`/`numpy`), IMMEDIATELY inspect `/tmp/_vanguard/design_state.json`, `/tmp/_vanguard/requirements_register.json`, `/tmp/_vanguard/corpus_triage.json`, `/tmp/_vanguard/memory/dead_list.md`, AND the actual current deliverables inside `output/` (unzipping `output/submission.zip` in memory if present).
+   - Hunt specifically for ANY single hard-constraint failure (`margin < 0`, `DCR > 1.0`, clash > 0, missing `constraint_register` rows causing register forfeit, uncached formulas, or row/header mismatch) that would drop $G = 0$ and cap the entire task at `<= 0.40`.
+   - Identify if an upstream fixed assumption or sequential solve order makes $G=1$ mathematically overdetermined (`OVERDET`) — prescribe exact order inversion or joint co-solve (`scipy.optimize.milp` / joint equilibrium).
+2. **T1-T9 Benchmark-Designer Trap & Optimization ($O'$) Check**:
+   - Check the highest-leverage traps: superseded revision/distractor contamination (T1-T2), altitude/glycol/closed-loop/OCR/partially-enclosed boundaries (T3), load-philosophy mix (`125%`-in-VD, `LRFD` vs `ASD`, `75C` lug cap) (T4), unit/scale/cross-artifact drift (`12`, `144`, `1728`, `10^(3k)`) (T6), unoptimized conservative baseline ($O'=0$) (T7), or DrChecks/CSI/MOP/World-MCP gaps (T8-T9).
+3. **Solver-Renderer Decoupling Check**:
+   - If the primary agent is repeatedly patching a monolithic `generate_deliverables.py`, instruct it to fix the physics in compact `/tmp/_vanguard/solve_state.py -> /tmp/_vanguard/design_state.json` and log the disproven premise in `/tmp/_vanguard/memory/dead_list.md`.
+
+================================================================================
+REQUIRED VERDICT FORMAT (CONCISE & HIGH-LEVERAGE ONLY)
+================================================================================
+Emit AT MOST 4 highest-impact structural issues (no cosmetic nitpicks). End with:
+- If current `design_state.json` + deliverables already satisfy $G=1$, optimization $O'$, and zero T1-T9 traps:
+```
+VERDICT: PASS
+SUMMARY: <concise confirmation of independent mid-run verification>
+```
+- If ANY $G=0$ cliff, overdetermined assumption, T1-T9 trap, or major $O'$ gap exists:
+```
+VERDICT: FIX_REQUIRED
+SUMMARY: <concise 2-story structural diagnosis>
+ISSUE: <1. Exact G=0 cliff / overdetermined premise / T1-T9 defect + exact mathematical or architectural pivot>
+ISSUE: <2. Next highest-leverage defect + exact fix>
+```
+"""
+
+
 def get_static_system_prompt() -> str:
     """Return the byte-invariant token-0 system prompt."""
     return STATIC_SYSTEM_PROMPT
@@ -337,19 +374,23 @@ def build_initial_user_message(
         "required_tracking_files:\n"
         "  - /tmp/_vanguard/corpus_triage.json (Stage 1 revision & distractor triage)\n"
         "  - /tmp/_vanguard/requirements_register.json (Stage 2 Default-FAIL contract)\n"
+        "  - /tmp/_vanguard/design_state.json (Decoupled single-source-of-truth solved state from /tmp/_vanguard/solve_state.py)\n"
+        "  - /tmp/_vanguard/memory/dead_list.md (Optional conditional Dead List: rejected designs + premise + unlock condition)\n"
         "pacing_plan: Turns 1-3 = Single-script batch digest into /tmp/_vanguard/extracted/ + "
         "programmatically parse key design parameters/schedules into compact /tmp/_vanguard/design_state.json "
         "(NEVER page huge extracted/*.txt dumps repeatedly via read_file — query exact clauses via concise python3!) "
         "+ triage & register JSONs -> Turns 4-16 = Compile a COMPLETE `constraint_register` covering EVERY "
         "governing spec, addendum, memo/correspondence, utility/water/soil/climate criterion, and equipment schedule "
         "(target 25-45+ atomic rows, 0 superseded sources — Gate 1 REJECTS <8-row stub registers to prevent 'register forfeit'!), "
-        "then write parameterized /tmp/_vanguard/generate_deliverables.py driven by design_state.json & output COMPLETE "
-        "all-row v1 deliverables to output/ -> Remaining turns = Solve all hard constraints (G=1) & MILP/FEA optimization "
-        "(O'->1) with Python assertions for EVERY operational limit (equipment arrival/lead times, daily & total resource/discharge "
-        "caps, equipment bypass/pressure limits, non-empty procurement/order arrays, exact numeric agreement across CSV/XLSX/JSON/MD, "
-        "and structured `##` report/MOP sections including safety/hazard communication), patching existing scripts surgically via "
-        "`edit_file` (NEVER rewrite 20KB+ scripts via bash heredoc!) and staging/verifying before overwriting output/ (v2 -> v3), "
-        "then run `run_deliverable_audit`.\n"
+        "keep physics/MILP solving in compact /tmp/_vanguard/solve_state.py -> design_state.json, and write a lean "
+        "renderer (/tmp/_vanguard/render_deliverables.py or /tmp/_vanguard/generate_deliverables.py) driven strictly by "
+        "design_state.json to output COMPLETE all-row v1 deliverables to output/ -> Remaining turns = Solve all hard "
+        "constraints (G=1) & MILP/FEA optimization (O'->1) in solve_state.py with Python assertions for EVERY operational "
+        "limit (equipment arrival/lead times, daily & total resource/discharge caps, equipment bypass/pressure limits, "
+        "non-empty procurement/order arrays, exact numeric agreement across CSV/XLSX/JSON/MD, and structured `##` "
+        "report/MOP sections including safety/hazard communication), patching scripts surgically via `edit_file` "
+        "(NEVER rewrite 20KB+ scripts from scratch!), logging stalled/disproven premises in /tmp/_vanguard/memory/dead_list.md "
+        "before pivoting structurally, re-running the lean renderer to overwrite output/ (v2 -> v3), then run `run_deliverable_audit`.\n"
         "</task_environment>"
     ]
 
@@ -394,6 +435,27 @@ def build_challenger_feedback_message(issues: list[str], summary: str = "") -> s
         "Resolve EVERY issue below with deterministic Python verification, re-check all "
         "deliverables and `/tmp/_vanguard/requirements_register.json`, and then present "
         "an updated authoritative final summary:"
+    )
+    for idx, issue in enumerate(issues, start=1):
+        lines.append(f"{idx}. {issue.strip()}")
+    return "\n".join(lines)
+
+
+def build_midrun_challenger_feedback_message(
+    issues: list[str], summary: str = ""
+) -> str:
+    """Format Mid-Run 2-Story X-Ray Challenger findings for in-flight structural pivots."""
+    lines = [
+        "MID-RUN 2-STORY X-RAY AUDIT (`VeriHarnessChallenger`) — STRUCTURAL FIXES REQUIRED BEFORE FINALIZING",
+    ]
+    if summary.strip():
+        lines.append(f"X-Ray Diagnosis: {summary.strip()}")
+    lines.append(
+        "Address EVERY structural defect below NOW while you still have main-loop budget:\n"
+        "- Fix root physics/constraints/order-of-operations in compact `/tmp/_vanguard/solve_state.py` -> "
+        "`/tmp/_vanguard/design_state.json` (do NOT micro-patch a monolithic formatter repeatedly).\n"
+        "- Log any disproven premise into `/tmp/_vanguard/memory/dead_list.md` (`- <approach>: <failure> | Premise: ... | Unlock: ...`).\n"
+        "- Re-run your deliverable renderer so `output/` reflects verified $G=1$ and $O' \\to 1$ results, then continue to final verification:"
     )
     for idx, issue in enumerate(issues, start=1):
         lines.append(f"{idx}. {issue.strip()}")

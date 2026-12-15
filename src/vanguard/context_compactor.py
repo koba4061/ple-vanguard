@@ -58,6 +58,7 @@ TRANSPARENT_TAIL_CHARS = 180
 TRANSPARENT_MARKER = "[TRANSPARENT_COMPACT]"
 TRANSPARENT_INDEX_HEADER = "[Transparent Compaction — External Scratch Memory Index]"
 DEFAULT_MEMORY_DIR = "/tmp/_vanguard/memory"
+DEFAULT_DEAD_LIST_PATH = "/tmp/_vanguard/memory/dead_list.md"
 DEFAULT_TOOL_LOG_DIR = "/tmp/_vanguard/logs"
 MAX_ARCHIVE_WRITE_CHARS = 3_000_000
 IMAGE_TOKENS_ESTIMATE = 1_600
@@ -74,9 +75,9 @@ EXISTING_OFFLOAD_PATH_RE = re.compile(
 _WORKSPACE_INDEX_PROBE_PY = (
     "import json,os\n"
     "root='/tmp/_vanguard'\n"
-    "out={'exists':os.path.isdir(root),'files':[],'dirs':{},'req':None}\n"
+    "out={'exists':os.path.isdir(root),'files':[],'dirs':{},'req':None,'dead_list':None}\n"
     "if out['exists']:\n"
-    " for fn in ('corpus_triage.json','design_state.json','generate_deliverables.py','build_deliverables.py','requirements_register.json'):\n"
+    " for fn in ('corpus_triage.json','design_state.json','solve_state.py','render_deliverables.py','generate_deliverables.py','build_deliverables.py','requirements_register.json'):\n"
     "  p=os.path.join(root,fn)\n"
     "  if os.path.isfile(p):\n"
     "   out['files'].append([fn,os.path.getsize(p)])\n"
@@ -95,6 +96,13 @@ _WORKSPACE_INDEX_PROBE_PY = (
     "    passed=sum(1 for r in rows if r.get('passed') is True)\n"
     "    open_ids=[str(r.get('id') or r.get('req_id') or r.get('name') or f'#{i}')[:32] for i,r in enumerate(rows,1) if r.get('passed') is not True][:8]\n"
     "    out['req']={'passed':passed,'total':len(rows),'open_ids':open_ids}\n"
+    "  except Exception: pass\n"
+    " dlp=os.path.join(root,'memory','dead_list.md')\n"
+    " if os.path.isfile(dlp) and os.path.getsize(dlp)<=200_000:\n"
+    "  try:\n"
+    "   entries=[ln.strip() for ln in open(dlp,'r',encoding='utf-8',errors='replace') if ln.strip().startswith(('- ','* '))]\n"
+    "   if entries:\n"
+    "    out['dead_list']={'count':len(entries),'latest':[e[:120] for e in entries[-3:]]}\n"
     "  except Exception: pass\n"
     "print(json.dumps(out,ensure_ascii=False))\n"
 )
@@ -958,6 +966,242 @@ class DoomLoopDetector:
         return None
 
 
+_PREINSTALLED_SCRATCH_BASENAMES: frozenset[str] = frozenset(
+    {
+        "eng_toolkit.py",
+        "eng_standards_50.py",
+        "ooxml_verifier.py",
+        "drawing_tiler.py",
+        "vanguard_invariants.py",
+        "vanguard_mech.py",
+        "vanguard_elec.py",
+        "vanguard_civil_struct.py",
+        "vanguard_grader_lens.py",
+        "toolkit_registry.py",
+        "_vanguard_audit_runner.py",
+    }
+)
+_AUDIT_TAG_RE = re.compile(r"\[([A-Z][A-Z0-9_]{3,})\]")
+_PLATEAU_PRIORITY_AUDIT_TAGS: frozenset[str] = frozenset(
+    {
+        "TABLE_ALL_PASS_CONTRADICTION",
+        "TABLE_HARD_FAIL_PRESENT",
+        "KNIFE_EDGE_MARGIN",
+        "XARTIFACT_SCALE_SLIP",
+        "XARTIFACT_NUMERIC_DRIFT",
+        "DISPOSITION_BLANK_OR_DEFERRAL",
+        "DISPOSITION_STUB_OR_MISSING_REFS",
+        "CSI_SPEC_MISSING_PART",
+        "SPEC_UNRESOLVED_EDIT_BRACKET",
+        "MOP_MISSING_SAFETY_ISOLATION",
+        "MOP_MISSING_ACCEPTANCE_CRITERIA",
+        "MOP_MISSING_ABORT_ROLLBACK",
+        "NARRATIVE_SUPERSEDED_UNQUALIFIED",
+        "NARRATIVE_SILENT_EXCLUSION",
+        "RUBRIC_HEDGED_VERDICT",
+        "REPORT_DRAFT_PLACEHOLDER",
+        "RUBRIC_MISSING_RATIONALE",
+        "RUBRIC_NO_QUANTITATIVE_EVIDENCE",
+        "DXF_DIM_OVERRIDE_MISMATCH",
+        "XLSX_HARDCODE_IN_FORMULA_COL",
+        "REGISTER_MISSING",
+        "JSON_EMPTY_FIELD",
+        "XLSX_NO_FORMULAS",
+        "STAGED_UNPROMOTED",
+    }
+)
+
+
+class SemanticPlateauDetector:
+    """Detects 1-story local-optimum grooves even when tool calls return `exit_code=0`.
+
+    Triggers a bounded Runtime Gate 0.5 (2-Story Structural Escalation) interrupt when:
+    1. The same agent-authored `.py` script is mutated `>= script_churn_threshold` times
+       (monolithic patch churn without escaping the current structure), OR
+    2. `>= audit_stall_threshold` consecutive Gate-1 audit snapshots retain unresolved
+       critical errors or identical priority Grader-Lens warning tags with non-decreasing
+       issue count, OR
+    3. `requirements_register.json` `unmet_req_count > 0` fails to decrease across
+       `>= unmet_req_stall_threshold` consecutive verification checkpoints.
+    """
+
+    def __init__(
+        self,
+        *,
+        script_churn_threshold: int = 3,
+        audit_stall_threshold: int = 2,
+        unmet_req_stall_threshold: int = 2,
+        cooldown_turns: int = 4,
+        max_escalations: int = 2,
+        dead_list_path: str = DEFAULT_DEAD_LIST_PATH,
+    ) -> None:
+        self.script_churn_threshold: int = max(2, int(script_churn_threshold))
+        self.audit_stall_threshold: int = max(2, int(audit_stall_threshold))
+        self.unmet_req_stall_threshold: int = max(2, int(unmet_req_stall_threshold))
+        self.cooldown_turns: int = max(1, int(cooldown_turns))
+        self.max_escalations: int = max(1, int(max_escalations))
+        self.dead_list_path: str = dead_list_path
+
+        self.turn_index: int = 0
+        self._script_mutations: dict[str, int] = {}
+        self._last_audit_sig: tuple[int, tuple[str, ...]] | None = None
+        self._audit_stall_streak: int = 0
+        self._last_unmet_req: int | None = None
+        self._unmet_req_stall_streak: int = 0
+        self._escalation_count: int = 0
+        self._last_escalation_turn: int = -10_000
+        self._last_escalation_reason: str | None = None
+        self.last_warning: str | None = None
+
+    @property
+    def escalation_count(self) -> int:
+        return self._escalation_count
+
+    @property
+    def has_escalated(self) -> bool:
+        return self._escalation_count > 0
+
+    @property
+    def last_escalation_reason(self) -> str | None:
+        return self._last_escalation_reason
+
+    def advance_turn(self, turn: int | None = None) -> int:
+        if turn is None:
+            self.turn_index += 1
+        else:
+            self.turn_index = int(turn)
+        return self.turn_index
+
+    def _can_escalate(self) -> bool:
+        if self._escalation_count >= self.max_escalations:
+            return False
+        if (self.turn_index - self._last_escalation_turn) < self.cooldown_turns:
+            return False
+        return True
+
+    def _emit_escalation(self, reason: str, target_hint: str = "") -> str:
+        self._escalation_count += 1
+        self._last_escalation_turn = self.turn_index
+        self._last_escalation_reason = reason
+        target_clause = f" Target: `{target_hint}`." if target_hint else ""
+        msg = (
+            f"[RUNTIME GATE 0.5 — 2-STORY STRUCTURAL ESCALATION (#{self._escalation_count}): "
+            f"{reason}]{target_clause}\n"
+            "You appear locked inside a 1-story local-optimum patching loop (`exit_code=0` "
+            "micro-edits within the same script/premise). STOP editing the deliverable monolith "
+            "on this turn and perform a 3-point 2-Story X-Ray Audit before touching deliverables again:\n"
+            "1. **Entropy / Solver-Renderer Decoupling**: Do NOT keep patching a 30-50 KB "
+            "`generate_deliverables.py` monolith. Keep physics/constraint/MILP solving in a compact "
+            "`/tmp/_vanguard/solve_state.py` -> `/tmp/_vanguard/design_state.json`, and let "
+            "`render_deliverables.py` (or `generate_deliverables.py`) ONLY read `design_state.json`.\n"
+            "2. **Overdetermination & Order Inversion (10-Line Falsification)**: Run a concise "
+            "Python check to test whether an upstream fixed assumption (governing revision, load "
+            "philosophy, sequential sizing order, Z-band/routing assignment, or unit conversion) "
+            "makes $G=1$ mathematically overdetermined (`OVERDET`). Invert the solve order or "
+            "co-solve jointly (`scipy.optimize.milp` / joint equilibrium) instead of 1-parameter tweaks.\n"
+            f"3. **Conditional Dead List**: Append the stalled approach to `{self.dead_list_path}` "
+            "using `- <approach>: <observed failure/margin> | Premise: <fixed assumption> | "
+            "Unlock condition: <change required to revive>` so it is never reinvented after compaction."
+        )
+        self.last_warning = msg
+        return msg
+
+    @staticmethod
+    def _normalize_script_path(path: str) -> str:
+        return str(path or "").replace("\\", "/").strip()
+
+    def record_script_mutation(
+        self,
+        path: str,
+        *,
+        tool_name: str = "write_file",
+        is_error: bool = False,
+    ) -> str | None:
+        """Records a successful mutation to an agent-authored `.py` script."""
+        if is_error:
+            return None
+        norm = self._normalize_script_path(path)
+        if not norm.endswith(".py"):
+            return None
+        base = norm.rsplit("/", 1)[-1]
+        if base in _PREINSTALLED_SCRATCH_BASENAMES or base.startswith("_vanguard_audit_"):
+            return None
+
+        count = self._script_mutations.get(norm, 0) + 1
+        self._script_mutations[norm] = count
+        if count >= self.script_churn_threshold and self._can_escalate():
+            # Reset counter for this path so a subsequent escalation requires fresh churn.
+            self._script_mutations[norm] = 0
+            return self._emit_escalation(
+                f"script `{base}` was mutated {count}x via `{tool_name}` without escaping the current design cycle",
+                target_hint=norm,
+            )
+        return None
+
+    def record_audit_snapshot(
+        self,
+        *,
+        critical_errors: list[str] | tuple[str, ...],
+        warnings: list[str] | tuple[str, ...],
+        unmet_req_count: int | None = None,
+    ) -> str | None:
+        """Tracks consecutive Gate-1 audits and unmet requirement counts for plateau stalls."""
+        crit_count = len(critical_errors)
+        priority_tags: set[str] = set()
+        for item in (*critical_errors, *warnings):
+            for tag in _AUDIT_TAG_RE.findall(str(item)):
+                if tag in _PLATEAU_PRIORITY_AUDIT_TAGS:
+                    priority_tags.add(tag)
+
+        sig = (crit_count, tuple(sorted(priority_tags)))
+        has_active_defect = crit_count > 0 or bool(priority_tags)
+        if has_active_defect:
+            if (
+                self._last_audit_sig is not None
+                and sig[0] >= self._last_audit_sig[0]
+                and (sig == self._last_audit_sig or (crit_count > 0 and self._last_audit_sig[0] > 0))
+            ):
+                self._audit_stall_streak += 1
+            else:
+                self._audit_stall_streak = 1
+            self._last_audit_sig = sig
+        else:
+            self._last_audit_sig = None
+            self._audit_stall_streak = 0
+
+        if unmet_req_count is not None:
+            u = int(unmet_req_count)
+            if u > 0:
+                if self._last_unmet_req is not None and u >= self._last_unmet_req:
+                    self._unmet_req_stall_streak += 1
+                else:
+                    self._unmet_req_stall_streak = 1
+                self._last_unmet_req = u
+            else:
+                self._last_unmet_req = 0
+                self._unmet_req_stall_streak = 0
+
+        if self._audit_stall_streak >= self.audit_stall_threshold and self._can_escalate():
+            streak = self._audit_stall_streak
+            self._audit_stall_streak = 0
+            tags_str = ", ".join(f"[{t}]" for t in sig[1][:4]) or "critical_errors"
+            return self._emit_escalation(
+                f"Gate-1 defects stalled across {streak} consecutive audits (crit={crit_count}, tags={tags_str})"
+            )
+
+        if (
+            self._unmet_req_stall_streak >= self.unmet_req_stall_threshold
+            and self._can_escalate()
+        ):
+            streak = self._unmet_req_stall_streak
+            u_now = self._last_unmet_req
+            self._unmet_req_stall_streak = 0
+            return self._emit_escalation(
+                f"requirements_register.json stayed at {u_now} unmet item(s) across {streak} consecutive checks"
+            )
+        return None
+
+
 class ContextCompactor:
     """Non-destructive APEC conversation compactor with atomic turn-group slicing."""
 
@@ -1215,6 +1459,15 @@ class ContextCompactor:
                                 lines.append(
                                     f"- `/tmp/_vanguard/requirements_register.json`: "
                                     f"{req.get('passed', 0)}/{req.get('total', 0)} passed{open_s}"
+                                )
+                            dead_list = info.get("dead_list")
+                            if isinstance(dead_list, dict) and int(dead_list.get("count") or 0) > 0:
+                                dl_latest = dead_list.get("latest") or []
+                                dl_preview = " | ".join(str(x) for x in dl_latest[:3])
+                                lines.append(
+                                    f"- Conditional Dead List (`{DEFAULT_DEAD_LIST_PATH}`): "
+                                    f"{int(dead_list['count'])} rejected approach(es) — DO NOT RETRY "
+                                    f"unless unlock condition holds: {dl_preview}"
                                 )
                             files = info.get("files") or []
                             if files:

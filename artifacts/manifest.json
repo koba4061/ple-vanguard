@@ -1,11 +1,11 @@
 {
   "format": 1,
   "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-  "created": "2026-12-10T03:13:12Z",
+  "created": "2026-12-15T04:40:30Z",
   "harness": {
     "name": "ple-vanguard",
     "model_api": "google-cloud/gemini-4-hydrogen",
-    "tree": "a994426ec37f459f2efad193bbba2718a0702e71fa810b70f60b293e1cfb89ff",
+    "tree": "c62901b4ca9c573263a62544f8818361daf88a7fb8d2df2b461f8fd7d0c01076",
     "files": {
       ".gitattributes": "100644 6313b56c57848efce05faa7aa7e901ccfc2886ea",
       ".gitignore": "100644 8e36e55d5152b58bd05b2b619334e270ac5e474b",
@@ -16,11 +16,11 @@
       "scripts/wsl_sequential_eval.sh": "100644 e458ce4c56b4e34c2d05bdf222eb17eaa97b346c",
       "serve.py": "100644 6972459b822eaa05eebf5d216e52a2ab6899a359",
       "src/__init__.py": "100644 de9851bc08bf5e26b08911884aa448123f35d561",
-      "src/vanguard/__init__.py": "100644 ff3930933253d43dfd1de2c85dbe28f8e79a97da",
-      "src/vanguard/agent_loop.py": "100644 5d6c450afb7b943109639ac626e0595aa6a7e162",
-      "src/vanguard/challenger.py": "100644 6c4e2d8402899b4584fe71a9e7034a14de4b1273",
+      "src/vanguard/__init__.py": "100644 5d69645d801d107355a7aa14e2b05098c5ee3c10",
+      "src/vanguard/agent_loop.py": "100644 2b09c85a4efcf4ce45a8cf43183f9d5419681f8a",
+      "src/vanguard/challenger.py": "100644 09d2cafe4ec9769268c15ef7d41b804800212b17",
       "src/vanguard/container_audit.py": "100644 914c06ee23000bfa2c44f3887305a7acd8f4098d",
-      "src/vanguard/context_compactor.py": "100644 d8f78b9c3e1fd8e290f561a506f692fd25d64700",
+      "src/vanguard/context_compactor.py": "100644 388886ec8c9aa026578f865b20707acbf76be670",
       "src/vanguard/drawing_tiler.py": "100644 91013343e28f23fc1e56d832be901d5723e47d15",
       "src/vanguard/eng_standards_50.py": "100644 f607ad338b04d8610857010788937929afac5048",
       "src/vanguard/eng_toolkit.py": "100644 93a24de8c86d758d754a4a8d713138cc3130a655",
@@ -28,7 +28,7 @@
       "src/vanguard/mcp_supervisor.py": "100644 19fb4f1497265f439cdea53dd5a8a048aa18a932",
       "src/vanguard/model_client.py": "100644 a917b15c17e30d23e5dfa7d2f14885445bbd8e10",
       "src/vanguard/ooxml_verifier.py": "100644 38d2f28732815efd15a50fd2206f625517406dca",
-      "src/vanguard/prompts.py": "100644 217e7390affb2459c4c5f0482ed3f5f8320d8554",
+      "src/vanguard/prompts.py": "100644 173005587900a174aa81045f206de85c5dd0e831",
       "src/vanguard/protocol_bridge.py": "100644 f07398eb151b0c7c17d3dac1a264cb3637de9b33",
       "src/vanguard/toolkit_registry.py": "100644 5827ac3e9ba68da1ec1ada68f2272d0d61bc0a9c",
       "src/vanguard/vanguard_civil_struct.py": "100644 42cdf64547e20ac2e3b9a982b86ef672801f0535",
@@ -36,7 +36,7 @@
       "src/vanguard/vanguard_grader_lens.py": "100644 165c4b7efea8cf86176b32925d88070416d38e1c",
       "src/vanguard/vanguard_invariants.py": "100644 259da4fc01ea64b3b3d9a6d2d82af0c313ed3e11",
       "src/vanguard/vanguard_mech.py": "100644 de04171c853664fdb7e15daaa40409af95e1c4c8",
-      "submission.yaml": "100644 6ea14d1f6f89e161f6322ceb2cbda4739715a272",
+      "submission.yaml": "100644 1e2768e93260730d52720e95343db516291dcf4f",
       "tests/test_core_transport_and_context.py": "100644 50a553d24148c1335cfbc207d1b0867cddf077b3",
       "tests/test_e2e_agent_loop.py": "100644 f4cf382593862ccf9b868bf6d2a6d72c0162f751",
       "tests/test_eng_toolkit.py": "100644 ca819975b633f5d0a951593e831f034b084bad88",
@@ -52,9 +52,10 @@
       "tests/test_v2_4_grader_lens_precision.py": "100644 78d70582f3c0d3ee77b2e6c3bfbbf1a574bc7461",
       "tests/test_v2_5_dual_loop_r1_fixes.py": "100644 93c9f057c9c8f8a6160e772d9b97664b7abc286f",
       "tests/test_v2_6_dual_loop_r2_fixes.py": "100644 5a2b80b4bad42baa49442d9e8845d8cc60dfb45b",
+      "tests/test_v2_8_runtime_2story_escalation.py": "100644 5db6e852694d8b41c3d3c47c507f2c0b253d412a",
       "tests/test_verification_and_prompts.py": "100644 9b62685d7f8e05a7909312793c41eaa878c07fb9"
     },
-    "commit": "4857be96294ea85560f79f2d83dc7df0bcfb2323",
+    "commit": "f5147a3072e7cea3bfda9bbcd252692b44850ecf",
     "dirty": false
   },
   "tasks": {
@@ -159,20 +160,6 @@
       "deleted": [],
       "skipped": []
     },
-    "lv-cable-sizing": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "v2_v220_formula_loop1_lv_cable_20261207_174131",
-      "trial": "lv-cable-sizing__qi9nd7R",
-      "ended": "ok",
-      "reward": 0.274286,
-      "tree": "6504a5739b0bb3077bee6caad4fa100374c145a790392212de5b64ffabbb94f7",
-      "files": {
-        "filesystem/electrical__lv_cable_sizing__blind/output/submission.zip": "8c5b260b12c41df788ca7e7db7172ce665b211d2"
-      },
-      "final_message": "f481ad09b18a6d13039871cddbfd334744c5ce0a",
-      "deleted": [],
-      "skipped": []
-    },
     "heat-rejection-life-cycle-cost": {
       "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "v2_v220_formula_loop2_heat_rejection_20261207_175903",
@@ -184,20 +171,6 @@
         "filesystem/final_batch4__mechanical_task3_ct_heat_lcc__blind/output/submission.zip": "671bf109b2e37a95aa03fbb79178f8afb6b51a38"
       },
       "final_message": "d24cb64048df8b68a5bdb3d0c5687f83d38dfd7c",
-      "deleted": [],
-      "skipped": []
-    },
-    "frame-extension-method": {
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
-      "run": "v2_v220_formula_loop3_frame_extension_20261207_181828",
-      "trial": "frame-extension-method__nhndxR9",
-      "ended": "ok",
-      "reward": 0.3733,
-      "tree": "57692aa387cd65f0983ab713a7c5e63fe1ee4ee449cb2c7c2659d01fcde8d410",
-      "files": {
-        "filesystem/field_eng__constructability_4d__blind/output/submission.zip": "2c0cf4262cc4bcee13bc064a0e127eb282e9d74d"
-      },
-      "final_message": "7aab3a41d7435cf7f2b0fd2e5133772d85c0a6cb",
       "deleted": [],
       "skipped": []
     },
@@ -258,16 +231,44 @@
       "skipped": []
     },
     "mv-conveyance-study": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "run": "v2_v27_r3_mv_conveyance_retry_20261210_115839",
       "trial": "mv-conveyance-study__DbD7wew",
       "ended": "ok",
       "reward": 0.107526,
       "tree": "a994426ec37f459f2efad193bbba2718a0702e71fa810b70f60b293e1cfb89ff",
-      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
       "files": {
         "filesystem/final_batch4__electrical_task12_conveyance_study__blind/output/submission.zip": "89244ec54909bbe7d1523c6ad6e72458473532f3"
       },
       "final_message": "a454f4ee85915754b5d8533e3ca11509effb583e",
+      "deleted": [],
+      "skipped": []
+    },
+    "frame-extension-method": {
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "run": "v2_v28_m2_r1_frame_extension_20261215_122508",
+      "trial": "frame-extension-method__fz3yRYn",
+      "ended": "ok",
+      "reward": 0.369,
+      "tree": "3dd53ba6f42c2934118959083b458674a41b48615ed93c55190e38dde64088af",
+      "files": {
+        "filesystem/field_eng__constructability_4d__blind/output/submission.zip": "57829d313c8b04bc7a672385a3fb5b470d80703d"
+      },
+      "final_message": "f05cc30eda2637c9d2ddc42853b63b2fad00d8f6",
+      "deleted": [],
+      "skipped": []
+    },
+    "lv-cable-sizing": {
+      "run": "v2_v281_m2_r2_lv_cable_20261215_130829",
+      "trial": "lv-cable-sizing__KzDDyX3",
+      "ended": "ok",
+      "reward": 0.274286,
+      "tree": "c62901b4ca9c573263a62544f8818361daf88a7fb8d2df2b461f8fd7d0c01076",
+      "dev_set": "85ad6d96fbf76ee64d9fb6339b3bf342b07128a2ebadc0a10f008c95dac01a48",
+      "files": {
+        "filesystem/electrical__lv_cable_sizing__blind/output/submission.zip": "d4a8bac49016d08bb1bd286011a7c91fa32a1bfd"
+      },
+      "final_message": "517f36554d4586cec35ba1de934ba77afb7498a3",
       "deleted": [],
       "skipped": []
     }
