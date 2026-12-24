@@ -92,6 +92,8 @@ DEFAULT_CHALLENGER_MIN_SEC = 420.0
 DEFAULT_MAX_TURNS = 110
 DEFAULT_WRAP_UP_TOOL_TURNS = 10
 DEFAULT_MAX_TASK_COST_USD = 1.50
+DEFAULT_MAX_TASK_TOTAL_TOKENS = 88_000_000
+STAGE2_HARD_TOKEN_LIMIT = 100_000_000
 SHORT_TASK_AUDIT_THRESHOLD_SEC = 120.0
 POST_WRAPUP_VERIFY_MIN_SEC = 300.0
 MAX_VERIFIED_SNAPSHOT_BYTES = 20 * 1024 * 1024
@@ -133,6 +135,10 @@ _GENERATOR_SCRIPT_NAME_RE = re.compile(
     r"(?:(?:generate|build|make|create|package|export|write|render|produce)[_-].*deliverable.*\.py$"
     r"|build_and_verify.*\.py$"
     r"|generate_deliverables\.py$)",
+    re.IGNORECASE,
+)
+_SOLVER_SCRIPT_NAME_RE = re.compile(
+    r"^(?:solve_state|solve[_-].*)\.py$",
     re.IGNORECASE,
 )
 _EMERGENCY_ALLOWED_SCRATCH_SCRIPT_RE = re.compile(
@@ -335,6 +341,7 @@ class VanguardAgent:
         max_turns: int | None = None,
         wrap_up_tool_turns: int | None = None,
         max_task_cost_usd: float | None = None,
+        max_task_total_tokens: int | None = None,
         enable_baseline_snapshot: bool | None = None,
         enable_auto_audit: bool | None = None,
         enable_midrun_challenger: bool | None = None,
@@ -397,6 +404,16 @@ class VanguardAgent:
                 if max_task_cost_usd is not None
                 else os.environ.get(
                     "MAX_TASK_COST_USD", str(DEFAULT_MAX_TASK_COST_USD)
+                )
+            ),
+        )
+        self.max_task_total_tokens: int = max(
+            0,
+            int(
+                max_task_total_tokens
+                if max_task_total_tokens is not None
+                else os.environ.get(
+                    "MAX_TASK_TOTAL_TOKENS", str(DEFAULT_MAX_TASK_TOTAL_TOKENS)
                 )
             ),
         )
@@ -493,6 +510,8 @@ class VanguardAgent:
         self._read_image_paths: set[str] = set()
         self._last_written_generator_script: str | None = None
         self._last_written_generator_executed: bool = True
+        self._last_written_solver_script: str | None = None
+        self._last_written_solver_executed: bool = True
         self._scratch_py_sizes: dict[str, int] = {}
         self._in_emergency_packaging: bool = False
         self._emergency_turns_remaining: int = 0
@@ -544,6 +563,19 @@ class VanguardAgent:
     def has_mcp_tools(self) -> bool:
         """Returns True when `mcp_supervisor` has discovered at least one MCP tool."""
         return bool(self.mcp_supervisor.has_tools)
+
+    def _total_tokens_used(self) -> int:
+        """Returns cumulative tokens counted toward Stage 2's 100M per-task cap (cached + uncached input + output)."""
+        in_tok = int(getattr(self.session, "total_input_tokens", 0) or 0)
+        cache_tok = int(getattr(self.session, "total_cache_read_tokens", 0) or 0)
+        out_tok = int(getattr(self.session, "total_output_tokens", 0) or 0)
+        return max(in_tok, cache_tok) + out_tok
+
+    def _token_cap_triggered(self, *, frac: float = 1.0) -> bool:
+        """Returns True if cumulative tokens have reached `frac * max_task_total_tokens`."""
+        if self.max_task_total_tokens <= 0:
+            return False
+        return self._total_tokens_used() >= int(self.max_task_total_tokens * frac)
 
     def _select_turn_effort(
         self,
@@ -1221,6 +1253,10 @@ class VanguardAgent:
                     gen_base = os.path.basename(self._last_written_generator_script)
                     if gen_base and gen_base in cmd:
                         self._last_written_generator_executed = True
+                if self._last_written_solver_script:
+                    sol_base = os.path.basename(self._last_written_solver_script)
+                    if sol_base and sol_base in cmd:
+                        self._last_written_solver_executed = True
                 output = await self.workspace_tools.execute(
                     "bash", args, finish_margin=self.finish_margin_sec
                 )
@@ -1336,6 +1372,13 @@ class VanguardAgent:
                 ):
                     self._last_written_generator_script = target_p
                     self._last_written_generator_executed = False
+                if (
+                    is_scratch_write
+                    and not (isinstance(output, str) and output.lstrip().lower().startswith("error:"))
+                    and _SOLVER_SCRIPT_NAME_RE.search(os.path.basename(target_p))
+                ):
+                    self._last_written_solver_script = target_p
+                    self._last_written_solver_executed = False
                 if (
                     not self._in_emergency_packaging
                     and is_scratch_write
@@ -2009,6 +2052,9 @@ class VanguardAgent:
         if rem is not None and rem <= min_rem:
             return messages
 
+        if self._token_cap_triggered(frac=0.85):
+            return messages
+
         turn_num = turn_idx + 1
         should_fire = False
         trigger_reason = ""
@@ -2017,17 +2063,22 @@ class VanguardAgent:
             if cost_frac >= 0.78:
                 # Too close to 85% emergency wrap-up; leave remaining budget for packaging.
                 return messages
-            if self.plateau_detector.has_escalated and cost_frac >= 0.35:
+            if self.plateau_detector.has_escalated and (
+                cost_frac >= 0.35 or (turn_num >= 12 and cost_frac >= 0.15)
+            ):
                 should_fire = True
-                trigger_reason = f"plateau_escalated+cost={cost_frac:.0%}"
-            elif self.has_valid_deliverable and cost_frac >= 0.52 and turn_num >= 6:
+                trigger_reason = f"plateau_escalated+cost={cost_frac:.0%}+turn={turn_num}"
+            elif self.has_valid_deliverable and (
+                (cost_frac >= 0.52 and turn_num >= 6)
+                or (turn_num >= 24 and cost_frac >= 0.15)
+            ):
                 should_fire = True
-                trigger_reason = f"midrun_budget={cost_frac:.0%}"
+                trigger_reason = f"midrun_budget={cost_frac:.0%}+turn={turn_num}"
         else:
             if self.plateau_detector.has_escalated and turn_num >= 12:
                 should_fire = True
                 trigger_reason = f"plateau_escalated+turn={turn_num}"
-            elif self.has_valid_deliverable and turn_num >= 28:
+            elif self.has_valid_deliverable and turn_num >= 24:
                 should_fire = True
                 trigger_reason = f"midrun_turn={turn_num}"
 
@@ -2123,9 +2174,10 @@ class VanguardAgent:
             self.max_task_cost_usd > 0.0
             and self.session.estimated_cost_usd >= wrap_cost_trigger
         )
+        token_cap_triggered = self._token_cap_triggered(frac=1.0)
         effective_em_turns = (
             min(self.wrap_up_tool_turns, 4)
-            if cost_cap_triggered
+            if (cost_cap_triggered or token_cap_triggered)
             else self.wrap_up_tool_turns
         )
         await self.session.log(
@@ -2209,14 +2261,31 @@ class VanguardAgent:
                             f"agent_loop: hard emergency cost ceiling reached (${self.session.estimated_cost_usd:.4f} >= ${self.max_task_cost_usd * 1.05:.2f}); finishing wrap-up"
                         )
                         break
+                    if (
+                        em_idx >= 1
+                        and self.max_task_total_tokens > 0
+                        and self._total_tokens_used()
+                        >= min(
+                            int(self.max_task_total_tokens * 1.08),
+                            STAGE2_HARD_TOKEN_LIMIT - 4_000_000,
+                        )
+                    ):
+                        await self.session.log(
+                            f"agent_loop: hard emergency token ceiling reached ({self._total_tokens_used():,} tokens); finishing wrap-up"
+                        )
+                        break
                     try:
                         if self.compactor.should_compact(
                             work_msgs,
                             tools=tools,
                             reported_prompt_tokens=self.model_client.last_prompt_tokens,
                         ):
-                            work_msgs = await self.compactor.compact(
-                                work_msgs, force=True, reserve_sec=10.0
+                            work_msgs = await self._run_compaction_with_telemetry(
+                                work_msgs,
+                                tools=tools,
+                                force=True,
+                                reserve_sec=10.0,
+                                reason="emergency_wrap_up",
                             )
                         em_reply, work_msgs = await self._complete_with_overflow_recovery(
                             work_msgs,
@@ -2415,15 +2484,50 @@ class VanguardAgent:
         return await self._finalize_post_wrapup(work_msgs, fallback_txt, tools=tools)
 
     async def _run_zero_cost_generator_rescue(self) -> bool:
-        """If the agent wrote a deliverable generator script in `/tmp/_vanguard/` but hit the
-        emergency turn/cost ceiling before executing it, run it once at $0.00 API cost."""
-        script_p = self._last_written_generator_script
-        if not script_p or self._last_written_generator_executed:
-            return False
+        """Executes unexecuted scratch `solve_state.py` -> `render/generate_deliverables.py`
+        scripts once at $0.00 API cost if the loop ended before running them."""
         rem = self.session.time_left()
         if rem is not None and rem <= 25.0:
             return False
-        import shlex
+
+        ran_any_ok = False
+        solver_p = self._last_written_solver_script
+        if solver_p and not self._last_written_solver_executed:
+            self._last_written_solver_executed = True
+            await self.session.log(
+                f"agent_loop: ZERO-COST SOLVER RESCUE running unexecuted script {solver_p} ($0.00 API)"
+            )
+            try:
+                s_res = await self.workspace_tools.execute(
+                    "bash",
+                    {"command": f"python3 {shlex.quote(solver_p)}", "timeout_sec": 120},
+                    finish_margin=self.finish_margin_sec,
+                )
+                s_ok = bool(isinstance(s_res, str) and _BASH_ZERO_EXIT_RE.match(s_res))
+                await self.session.log(
+                    f"agent_loop: ZERO-COST SOLVER RESCUE finished (ok={s_ok}, out={str(s_res)[:160]!r})"
+                )
+                if s_ok:
+                    ran_any_ok = True
+                    # Re-render deliverables using the freshly updated design_state.json!
+                    if self._last_written_generator_script:
+                        self._last_written_generator_executed = False
+            except Cancelled:
+                raise
+            except Exception as exc:
+                await self.session.log(
+                    f"agent_loop: ZERO-COST SOLVER RESCUE skipped ({type(exc).__name__}: {exc})"
+                )
+
+        script_p = self._last_written_generator_script
+        if not script_p or self._last_written_generator_executed:
+            if ran_any_ok and self.baseline_snapshot is not None:
+                await self._refresh_deliverable_status()
+            return ran_any_ok
+
+        rem2 = self.session.time_left()
+        if rem2 is not None and rem2 <= 20.0:
+            return ran_any_ok
 
         self._last_written_generator_executed = True
         await self.session.log(
@@ -2439,16 +2543,16 @@ class VanguardAgent:
             await self.session.log(
                 f"agent_loop: ZERO-COST GENERATOR RESCUE finished (ok={ok}, out={str(res)[:160]!r})"
             )
-            if ok and self.baseline_snapshot is not None:
+            if (ok or ran_any_ok) and self.baseline_snapshot is not None:
                 await self._refresh_deliverable_status()
-            return ok
+            return ok or ran_any_ok
         except Cancelled:
             raise
         except Exception as exc:
             await self.session.log(
                 f"agent_loop: ZERO-COST GENERATOR RESCUE skipped ({type(exc).__name__}: {exc})"
             )
-            return False
+            return ran_any_ok
 
     async def _synthesize_zero_cost_final_summary(
         self,
@@ -2663,10 +2767,12 @@ class VanguardAgent:
             self.max_task_cost_usd > 0.0
             and self.session.estimated_cost_usd >= self.max_task_cost_usd * 1.10
         )
+        token_over_cap = self._token_cap_triggered(frac=1.05)
         can_post_verify = (
             self.verify_max_rounds > 0
             and bool(tools)
             and not cost_over_cap
+            and not token_over_cap
             and (rem is None or rem > POST_WRAPUP_VERIFY_MIN_SEC)
         )
         repair_prompt: str | None = None
@@ -2846,6 +2952,13 @@ class VanguardAgent:
                 )
                 return await self._wrap_up_before_deadline(messages, tools=tools)
 
+            if self._token_cap_triggered(frac=1.0):
+                await self.session.log(
+                    f"agent_loop: total token cap reached ({self._total_tokens_used():,} "
+                    f">= {self.max_task_total_tokens:,} of Stage-2 100M cap); wrapping up cleanly"
+                )
+                return await self._wrap_up_before_deadline(messages, tools=tools)
+
             self.doom_detector.advance_turn()
             self.plateau_detector.advance_turn(self._current_turn)
             messages = await self._maybe_inject_deliverable_checkpoint(_turn, messages)
@@ -2884,11 +2997,18 @@ class VanguardAgent:
             ) as exc:
                 await self.session.log(
                     f"agent_loop: upstream model API exhausted retries ({type(exc).__name__}); "
-                    "exiting cleanly via done to preserve workspace deliverables"
+                    "running zero-cost rescue & post-wrapup finalization to preserve workspace deliverables"
                 )
-                return (
+                await self._run_zero_cost_generator_rescue()
+                await self._sync_dual_filesystem_after_mcp(
+                    force=bool(self.enable_baseline_snapshot)
+                )
+                fallback_msg = (
                     str(self.session.effective_final_message).strip()
                     or "Completed workspace deliverables prior to upstream model rate/capacity limit."
+                )
+                return await self._finalize_post_wrapup(
+                    messages, fallback_msg, tools=None
                 )
 
             if reply.thinking_exhausted:
@@ -3114,7 +3234,7 @@ class VanguardAgent:
             if self.mcp_supervisor.last_write_seq > self._last_fs_sync_mcp_seq:
                 await self._sync_dual_filesystem_after_mcp()
 
-            if can_run_challenger and (
+            if can_run_challenger and not self._token_cap_triggered(frac=0.92) and (
                 self.max_task_cost_usd <= 0.0
                 or self.session.estimated_cost_usd < self.max_task_cost_usd * 0.80
             ):

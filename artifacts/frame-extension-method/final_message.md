@@ -1,55 +1,49 @@
-### PE Engineering Disposition & Method Package Sign-Off
+# Final Engineering Summary — Three-Lift Reinforced Concrete Frame Extension 4D Constructability & Temporary Works Method Package
 
-**Authoritative Conclusion:** The three-lift reinforced concrete frame extension (`L2`–`L4`, 42 zone-lifts, 294 activities) over the occupied ground floor is **FEASIBLE AND APPROVED FOR CONSTRUCTION** under **TWP-09 Revision C**, achieving a **210-day makespan** (40-day margin under the 250-day contract limit; `5,040 hr` equivalent) and a minimized **total zone-lift package price of 41,233.0 units** (`G = 1` across all 28 registered requirements in `/tmp/_vanguard/requirements_register.json`).
+## 1. Authoritative PE Disposition
+The complete 42-zone-lift, 294-activity construction sequence and temporary-works design package has been solved, independently verified against raw corpus tables and daily resource replay (`18/18` requirements passed in `/tmp/_vanguard/requirements_register.json`, `AuditReport ok=True`, `0` critical errors), and packaged into `/filesystem/field_eng__constructability_4d__blind/output/submission.zip` (`14,653 bytes`, containing all 6 required root-level deliverables with zero loose duplicate artifacts in `output/`).
 
----
+- **Committed 4D Construction Sequence**: Completes all `294` issued activities and `308` precedence edges in **197 days** (day `0` to day `197`), yielding **53 days** schedule margin below the `250-day` contract limit (`TWP-09 Rev C Cl. 3.3`), cumulative zone-lift finish sum `3,967` days, total temporary-works cost `25,442` units, and total package price `41,310` cost units (`Cl. 10.1–10.2`).
+- **Peak Daily Site Resource Replay (Day 0 to 197)**:
+  - Tower crane: `9.54 hr/day <= 10.00 hr/day` (`Cl. 8.1`; total job crane demand = `500.55 hr`)
+  - Active gangs: `7 gangs <= 8 gangs` (`Cl. 8.2`)
+  - Shoring + 25% reshoring yard stock: `3,586.92 sf` (`333.24 m²`) `<= 3,600.0 sf` (`334.45 m²`) (`Cl. 8.3`)
+  - Perimeter scaffold face yard stock: `105.0 ft` (`32.00 m`) `<= 120.0 ft` (`36.58 m`) (`Cl. 8.3`)
+  - Staged laydown: `16 units <= 16 units` (`Cl. 8.4`)
+  - Stair-core egress zones primary-shored concurrently (`Z-A-N`, `Z-B-S`, `Z-E-S`): `1 <= 1` (`Cl. 7.3`, `29 CFR 1926.34(a), (c)`)
 
-### 1. Governing Authority vs. Excluded Revisions & Distractors
+## 2. Governing Documents vs. Excluded Superseded / Out-of-Scope Documents
+- **Governing Documents**:
+  - `rules/TWP-09_temporary_works_procedure.md` (Revision C) & `rules/TWP-09_parameters.csv` (31 project parameters)
+  - Adopted OSHA standards: `rules/29_CFR_1926_450_definitions.md`, `rules/29_CFR_1926_451.md`, `rules/29_CFR_1926_703.md`, `rules/29_CFR_1926_250.md`, `rules/29_CFR_1926_34.md`, `rules/29_CFR_1926_1408.md` (Table A)
+  - Design & programme schedules: `model/{zone,storey,slab,column,grid}_schedule.csv`, `programme/{activity_list,precedence_index,zone_work_schedule}.csv`, `catalogue/*.csv`, `site/*.csv` (LivingBIM Dataset attribution `DOI 10.5281/zenodo.17934615`, **CC BY 4.0**)
+- **Explicitly Excluded (`[SUPERSEDED / OUT-OF-SCOPE - EXCLUDED]`)**:
+  - `rules/TWP-09_rev_B_SUPERSEDED.md` `[SUPERSEDED - EXCLUDED]`: superseded by Rev C (stale `310 d`, `4,500 sf`, `160 ft`, `10` gangs, `12` crane hr/day, `10 ft` reshores, `21 d` full strength).
+  - `programme/SUPERSEDED_baseline_programme_revA.csv` `[SUPERSEDED - EXCLUDED]`: superseded by `programme/activity_list.csv`.
+  - `method_statements/MS-14_facade_replacement_OTHER_SCOPE.md` `[OUT-OF-SCOPE - EXCLUDED]`: separate east curtain-wall glazing scope.
 
-| Document | Status | Disposition & Governing Basis |
-|---|---|---|
-| `rules/TWP-09_temporary_works_procedure.md` (Rev C) & `rules/TWP-09_parameters.csv` | **GOVERNING** | Authoritative procedure: 250-day deadline, 10.0 crane hr/day, 8 gangs, 3,600 sf (`334.45 m²`) shoring stock, 120 ft (`36.58 m`) scaffold face stock, 16 laydown units, 8 ft (`2.44 m`) reshore grid, 28-day full strength. |
-| Adopted Federal Criteria (`29 CFR 1926.451`, `.450`, `.703`, `.250`, `.34`, `.1408`) | **GOVERNING** | Scaffolds, concrete formwork/shoring/reshoring, storage, egress, and 34.5 kV Table A power-line safety. |
-| `model/*.csv`, `programme/activity_list.csv`, `programme/precedence_index.csv`, `programme/zone_work_schedule.csv`, `catalogue/*.csv`, `site/*.csv` | **GOVERNING** | Fixed geometry takeoff, 294 activities, 308 mandatory edges, catalog capacities/costs, and site constraints. |
-| `rules/TWP-09_rev_B_SUPERSEDED.md` | `[SUPERSEDED - EXCLUDED]` | Obsolete limits (310 days, 4,500 sf, 160 ft, 10 gangs, 12 crane hr, 10 ft reshores, 21-day strength, unreshored early striking) overridden by Rev C. |
-| `programme/SUPERSEDED_baseline_programme_revA.csv` | `[SUPERSEDED - EXCLUDED]` | Obsolete baseline programme replaced by `programme/activity_list.csv` and this package's re-sequenced schedule. |
-| `method_statements/MS-14_facade_replacement_OTHER_SCOPE.md` | `[OUT OF SCOPE - EXCLUDED]` | Separate east-elevation glazing contract; excluded from TWP-09 frame extension scope and constraint register. |
-| `model/L1_HW_IFC.ifc`, `model/L3_HW_IFC.ifc` | `[NON-GOVERNING PARTIAL EXPORTS]` | Per `handover/instruction_to_engineer.md`, CSV schedules in `model/` are the authoritative takeoff. |
+## 3. Committed Temporary-Works Design & Rejected Alternatives (Dual Units)
+- **Shoring & Early-Strike Reshoring (`TWP-09 Cl. 6.1, 6.3, 6.4`, `29 CFR 1926.703(a)(1), (b)(10), (e)(1)(i), (e)(2)`)**:
+  - Selected **`SP-16`** (`16.0 ft` / `4.877 m` max extension >= `13.826–13.836 ft` / `4.214–4.217 m` required; `6,000 lb` / `26.69 kN` rated capacity) across all 42 zone-lifts:
+    - `L2` Bands `A–C` (`387.6 psf` / `18.56 kPa` incl. `15 psf` protective deck & `50 psf` pump live load) and Bands `E–G` all levels (`397.6 psf` / `19.04 kPa` incl. `75 psf` bucket live load): **`3.5 ft`** (`1.067 m`) spacing, `4,748.1 lb/post` (`21.12 kN`) and `4,870.6 lb/post` (`21.67 kN`) <= `6,000 lb`.
+    - Remaining pump zones (`372.6 psf` / `17.84 kPa`): **`4.0 ft`** (`1.219 m`) spacing, `5,961.6 lb/post` (`26.52 kN`) <= `6,000 lb` (`38.4 lb` margin).
+  - Early-strike at **`7 days`** (`M40-PUMP`, `4,000 psi` / `27.6 MPa`) and **`4 days`** (`M50-HE`, `5,000 psi` / `34.5 MPa`) with concurrent **`RS-16`** reshores (`6,000 lb` / `26.69 kN`) at **`8.0 ft × 8.0 ft`** (`2.438 m`) until **`28 days`** post-`POUR`.
+  - *Rejected*: Un-reshored 28-day holding (~`358.5` days > `250 d`), `SP-09` (`9.0 ft` < `13.826 ft`), `SP-13` (`13.0 ft` < `13.826 ft`), `SP-20` (`4,200 lb` cap < `4,748 lb` at `3.5 ft`, `7` units > `5` units), `4.0 ft` grid on occupied/bucket zones (`6,201.6–6,361.6 lb > 6,000 lb`).
+- **Lateral Stability (`TWP-09 Cl. 6.2`)**:
+  - `2%` notional lateral load (`5,792–9,144 lb` / `25.76–40.67 kN`) governs over `12 psf` (`0.575 kPa`) wind (`845–1,451 lb`).
+  - `29` zone-lifts use cured same-level `adjacent_diaphragm` (`0` braced bays, `>= 100,000 lb` / `444.8 kN` slab shear capacity); `13` starter/independent zone-lifts use `XB-1` `temporary_bracing` (`4,000 lb/bay` / `17.79 kN/bay`, `2–3` braced bays, min margin `1,170.0 lb` / `5.20 kN`).
+- **Scaffolds & Access (`TWP-09 Cl. 4–5`, `29 CFR 1926.451`)**:
+  - `SF-3` (`3.0 ft` / `0.914 m` wide, `3` `PL-95` planks = `28.5 in` / `724 mm` wide, `4,500 lb` / `20.02 kN` capacity) for `light` (`750 lb/bay`) and `medium` (`1,000 lb/bay`, `L2` Bands `A–C`); `SF-5` (`5.0 ft` / `1.524 m` wide, `6` `PL-95` planks = `57.0 in` / `1,448 mm` wide, `9,000 lb` / `40.03 kN` capacity) for `heavy` (`1,750 lb/bay`, Bands `E–G`). `SF-7` rejected due to higher system cost per bay-length (`L2-Z-B-N`: `122` vs `100` cost units).
+  - Rest platforms (`2` levels) on `L3` (`35.42 ft` / `10.80 m`) and `L4` (`52.08 ft` / `15.87 m`) (`> 35 ft`), `42.0 in` (`1.067 m`) guardrails on open sides and ends, `12.0 in` (`305 mm`) front gap (`<= 14 in`), `hook_on_ladder` access, mudsill bearing `<= 771 psf` (`36.9 kPa`) `<= 2,000 psf`, `4:1` ties at `[13.0]`/`[13.0, 32.5]`/`[13.0, 32.5, 52.0] ft` (`SF-3`) and `[]`/`[19.5]`/`[19.5, 45.5] ft` (`SF-5`).
+- **Crane & Power Line (`TWP-09 Cl. 9.1–9.2`, `29 CFR 1926.1408`)**:
+  - Selected closest valid stand `{CP-W, CP-C, CP-E}` within `[40.0, 140.0] ft` (`43.12–82.27 ft` / `13.14–25.08 m`); min capacity margin `2,440.4 lb` (`10.86 kN`) above `13,665 lb` (`60.78 kN`) heaviest pick; `demarcated_radius_ft = 140.0 ft` (`42.67 m`) `<= 155.0 - 10.0 = 145.0 ft` (`44.20 m`) under Option (3) Table A for the north `34.5 kV` line. *Rejected*: `CP-W` on `Z-A-S` (`38.51 ft < 40 ft`), `CP-C` on `Z-D-S` (`38.49 ft < 40 ft`), `CP-E` on `Z-G-S` (`38.56 ft < 40 ft`).
 
----
-
-### 2. Design Selections, Verified Margins & Rejected Alternatives
-
-| Subsystem | Selected Design (`US Customary / SI`) | Governing Margin / Verification | Rejected Alternatives & Disqualifying Reason |
-|---|---|---|---|
-| **Primary Shoring** | **`SP-16`** (`16.0 ft / 4.88 m` max ext., `6,000 lb / 26.69 kN` cap., cost `5`) at **`3.5 ft / 1.07 m`** (`L2` A–C `387.6 psf / 18.56 kPa`; E–G `397.6 psf / 19.04 kPa`) and **`4.0 ft / 1.22 m`** (`L2` D & `L3/L4` A–D `372.6 psf / 17.84 kPa`) | Req. ext. `13.836 ft (4.22 m) <= 16.0 ft`; peak post load `5,961.6 lb (26.52 kN) <= 6,000 lb` (`38.4 lb` margin) | `SP-09` (`9 ft`), `SP-13` (`13 ft`): fail min extension `< 13.826 ft`. `SP-20` (`4,200 lb`, cost `7`): lower capacity and `+40%` cost. `4.5–5.0 ft` spacing: exceeds `6,000 lb` capacity. |
-| **Striking & Reshoring** | Early strike (`7 d` `M40-PUMP`, `4 d` `M50-HE`) with **`RS-16`** at **`8.0 ft × 8.0 ft` (`2.44 m × 2.44 m`)** until **`28 d`** (`TWP-09 6.3–6.4`, `1926.703(b)(10),(e)(2)`) | Reduces primary shore cycle by `21–24 d`; reshore cost `52–80` units vs `84–96` units delay penalty (`4 units/d`) | Full-strength `28 d` strike without reshores: increases zone-lift price by `+4 to +44` units/zone and breaches 250-day makespan / 3,600 sf yard cap. |
-| **Access Scaffolds** | **`SF-3`** (`3.0 ft / 0.91 m` width, `7.0 ft / 2.13 m` bay) for `light` (`750 lb/bay`, 2 `PL-95`) & `medium` (`1,000 lb/bay`, 3 `PL-95`); **`SF-5`** (`5.0 ft / 1.52 m` width, `7.0 ft` bay) for `heavy` bands E–G (`1,750 lb/bay`, 5 `PL-95`). `42 in (1.07 m)` guardrails, `12 in (0.30 m)` front gap, `hook_on_ladder`, rest platform on `L3/L4` (`>35 ft`), `1.5 sf` mudsill | Plank SF `>= 4.00`; bearing `<= 1,000 psf <= 2,000 psf`; tie spacing `<= 19.5 ft` (`SF-3 <= 20 ft`) and `<= 26.0 ft` (`SF-5 <= 26 ft`); horiz. `<= 21.0 ft <= 30 ft`; `guardrail 42 in` in `[38, 45] in` | `SF-3` on heavy E–G: 5 planks (`47.5 in`) exceeds `36.0 in` frame width. `SF-7` (`10 ft` bay): violates `1926.451(b)(4)` `6 in` end overhang on `10 ft` `PL-95` planks. `SF-5` on A–D: `+50%` frame cost penalty. |
-| **Lateral Stability** | **`adjacent_diaphragm`** on **32/42** zone-lifts (`0 XB-1` cost); **`temporary_bracing`** (`XB-1` `4,000 lb / 17.79 kN`, `2–3` braced bays) on **10/42** starter zone-lifts (`TWP-09 6.2`) | Demand `6,022–9,512 lb (26.79–42.31 kN)` governed by `2%` notional vertical load (`> 12 psf` wind); all 42 `pass` | `XB-1` on all 42 zone-lifts: unnecessary `+6 to +9` units per zone-lift where cured adjacent diaphragm exists. |
-| **Crane & Power Line** | Fixed tower crane at **`CP-C`** `(98.0, 118.0 ft / 29.87, 35.97 m)`, max centroid radius **`105.14 ft (32.05 m)`** (`Z-A-N`), **`1926.1408` Option (3)** demarcated radius **`140.0 ft (42.67 m)`** | Min capacity `9,403 lb >= 8,752 lb` (`Z-A-N`), `16,114 lb >= 13,674 lb` (`Z-D-N`); approach to `34.5 kV` line `155 - 140 = 15.0 ft >= 10.0 ft` Table A | `CP-W`: insufficient capacity for `Z-D-N` (`9,444 < 13,674 lb`) and out of reach for E–G. `CP-E`: out of reach for A–C. |
-
----
-
-### 3. Site-Wide 4D Schedule & Resource Envelope Verification
-
-- **Makespan:** `210 days` (`<= 250 days`, margin `40 days`) covering all **294 activities** and **308 mandatory edges** plus TWP-09 Clause 7.2 vertical zone-sequence locks (`L2 -> L3 -> L4`).
-- **Peak Daily Crane Demand:** `9.65 crane hr/day <= 10.0 hr/day` (margin `0.35 hr/day`).
-- **Peak Concurrent Gangs:** `6 gangs <= 8 gangs` (margin `2 gangs`).
-- **Peak Shoring + 25% Reshoring Stock:** `3,549.88 sf (329.80 m²) <= 3,600.0 sf (334.45 m²)` (margin `50.12 sf`).
-- **Peak Scaffold Face Stock:** `114.63 ft (34.94 m) <= 120.0 ft (36.58 m)` (margin `5.37 ft`).
-- **Peak Laydown Units:** `12 units <= 16 units` (margin `4 units`).
-- **Peak Stair-Core Zones Shored (`Z-A-N`, `Z-B-S`, `Z-E-S`):** `1 <= 1` (`2` unobstructed exits open per `29 CFR 1926.34`).
-
----
-
-### 4. Deliverable Package & Independent Audit Confirmation
-
-- **Primary Deliverable Archive:** `/filesystem/field_eng__constructability_4d__blind/output/submission.zip` (integrity verified via `zipfile.ZipFile.testzip() is None`; loose duplicate files excluded from `output/`).
-- **Archive Contents (6 verified files):**
-  1. `construction_sequence.csv` (294 rows, exact durations & `finish_day - start_day`, verified workspace volumes)
-  2. `stability_check.csv` (42 rows, `demand_lb`, `capacity_lb >= demand_lb`, `verdict = pass`)
-  3. `occupancy_report.csv` (42 rows, exact day & crane-hour reconciliation with `construction_sequence.csv`)
-  4. `temporary_works.json` (42 zone-lifts, complete `shoring`, `reshore`, `scaffold`, `bracing`, `crane` schedules)
-  5. `constraint_register.csv` (62 atomic governing requirements; 0 citations to superseded or out-of-scope records)
-  6. `method_note.md` (872 words covering governing precedence, striking/reshoring, zone constraints, margins, and LivingBIM DOI `10.5281/zenodo.17934615` CC BY 4.0 attribution)
-- **Independent Verification:** `/tmp/_vanguard/audit_pkg.py` passed **28/28** requirements in `/tmp/_vanguard/requirements_register.json`. (No World-MCP tools were present or applicable in this workspace.)
+## 4. Verified Deliverable Paths
+- `/filesystem/field_eng__constructability_4d__blind/output/submission.zip` (`14,653 bytes`, `testzip() is None`), containing:
+  1. `construction_sequence.csv` (`294` activity rows)
+  2. `stability_check.csv` (`42` zone-lift rows)
+  3. `occupancy_report.csv` (`42` zone-lift rows)
+  4. `temporary_works.json` (`42` zone-lifts)
+  5. `constraint_register.csv` (`71` atomic governing requirement rows, `0` superseded/out-of-scope references)
+  6. `method_note.md` (`901` words with LivingBIM CC BY 4.0 attribution)
+- No World MCP tools were configured or invoked in this task.

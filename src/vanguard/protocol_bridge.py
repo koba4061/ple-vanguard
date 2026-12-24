@@ -117,19 +117,19 @@ def estimate_call_cost_usd(
     ident = (model or "").lower()
 
     if "claude" in ident:
-        in_rate, cache_rate, out_rate = 4.00, 0.40, 20.00
+        in_rate, cache_rate, out_rate = 4.00, 0.20, 20.00
     elif "flash-lite" in ident or "lite" in ident:
         in_rate, cache_rate, out_rate = 0.10, 0.01, 0.40
     elif "gemini-3.8-flash" in ident or "flash" in ident:
-        in_rate, cache_rate, out_rate = 0.50, 0.05, 3.00
+        in_rate, cache_rate, out_rate = 1.50, 0.15, 7.50
     elif "3.1-pro" in ident or "gemini-3.1" in ident:
-        tier_mult = 2.0 if in_tok > 200_000 else 1.0
-        in_rate = 1.25 * tier_mult
-        cache_rate = 0.125 * tier_mult
-        out_rate = 10.00 * tier_mult
+        if in_tok > 200_000:
+            in_rate, cache_rate, out_rate = 4.00, 0.40, 18.00
+        else:
+            in_rate, cache_rate, out_rate = 2.00, 0.20, 12.00
     elif "neon" in ident:
         in_rate, cache_rate, out_rate = 3.00, 0.15, 15.00
-    elif "hydrogen" in ident:
+    elif "hydrogen" in ident or "helium" in ident:
         in_rate, cache_rate, out_rate = 1.50, 0.075, 7.50
     elif "carbon" in ident or "argon" in ident or "gemini" in ident:
         tier_mult = 2.0 if in_tok > 200_000 else 1.0
@@ -145,13 +145,13 @@ def estimate_call_cost_usd(
             cache_rate = 0.10 * tier_mult
             out_rate = 10.00 * tier_mult
     elif "glm" in ident:
-        in_rate, cache_rate, out_rate = 1.40, 0.28, 4.40
+        in_rate, cache_rate, out_rate = 1.40, 0.14, 4.40
     elif "gemma" in ident:
         in_rate, cache_rate, out_rate = 0.15, 0.015, 0.60
     elif "gpt-oss" in ident:
-        in_rate, cache_rate, out_rate = 0.09, 0.02, 0.36
+        in_rate, cache_rate, out_rate = 0.09, 0.09, 0.36
     elif "llama" in ident:
-        in_rate, cache_rate, out_rate = 0.35, 0.10, 1.15
+        in_rate, cache_rate, out_rate = 0.35, 0.35, 1.15
     else:
         in_rate, cache_rate, out_rate = 2.00, 0.20, 10.00
 

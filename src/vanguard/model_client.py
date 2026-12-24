@@ -69,7 +69,7 @@ def estimate_call_cost_usd(
             in_rate, cache_rate, out_rate = 2.00, 0.20, 12.00
     elif "neon" in ident:
         in_rate, cache_rate, out_rate = 3.00, 0.15, 15.00
-    elif "hydrogen" in ident:
+    elif "hydrogen" in ident or "helium" in ident:
         in_rate, cache_rate, out_rate = 1.50, 0.075, 7.50
     elif "carbon" in ident or "argon" in ident or "gemini" in ident:
         # Gemini 4 Carbon / Argon: >200k context doubles input & output pricing.
@@ -345,14 +345,14 @@ def detect_profile(model_name: str, model_api: str = "") -> ModelProfile:
             supports_vision=True,
             use_responses_api=False,
         )
-    if any(tok in ident for tok in ("gemini", "neon", "carbon", "argon", "hydrogen")):
-        is_neon = "neon" in ident
-        is_65k_out = any(tok in ident for tok in ("neon", "hydrogen", "flash"))
+    if any(tok in ident for tok in ("gemini", "neon", "carbon", "argon", "hydrogen", "helium")):
+        is_xhigh = any(tok in ident for tok in ("neon", "hydrogen", "helium"))
+        is_65k_out = any(tok in ident for tok in ("neon", "hydrogen", "helium", "flash"))
         return ModelProfile(
             family="gemini",
-            default_effort="xhigh" if is_neon else "high",
+            default_effort="xhigh" if is_xhigh else "high",
             default_max_output_tokens=65536 if is_65k_out else 32768,
-            allow_xhigh=is_neon,
+            allow_xhigh=is_xhigh,
             strict_drop_params=False,
             supports_cache_control=False,
             supports_vision=True,
@@ -1293,6 +1293,7 @@ class ModelClient:
         )
         self.effort: str | None = self.profile.normalize_effort(env_effort)
         self._effort_unsupported: bool = False
+        self._xhigh_unsupported: bool = False
         self.token_limit_param: str = "max_completion_tokens"
         self.use_responses_api: bool = self.profile.use_responses_api
         self.include_stream_options: bool = True
@@ -1433,6 +1434,8 @@ class ModelClient:
             if reasoning_effort is not None
             else self.effort
         )
+        if self._xhigh_unsupported and effective_effort == "xhigh":
+            effective_effort = "high"
         if self._effort_unsupported:
             raw_params.pop("reasoning_effort", None)
         elif effective_effort is not None and "reasoning_effort" not in raw_params:
@@ -1624,8 +1627,15 @@ class ModelClient:
             return True
 
         if (self.effort is not None or not self._effort_unsupported) and re.search(
-            r"reasoning[._]effort", error_text, re.I
+            r"reasoning[._]effort|thinking[._]?level", error_text, re.I
         ):
+            if not self._xhigh_unsupported and (
+                self.effort == "xhigh" or self.profile.allow_xhigh
+            ):
+                self._xhigh_unsupported = True
+                if self.effort == "xhigh":
+                    self.effort = "high"
+                return True
             self.effort = None
             self._effort_unsupported = True
             return True

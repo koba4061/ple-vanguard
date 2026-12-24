@@ -1,400 +1,352 @@
-"""Coordinated IFC4 model generator for Data Hall (hall_seed000_d000).
-Generated from architectural/MEP/FP drawing set (A-101, A-301, A-601, A-602, E-101, F-101, M-101).
+#!/usr/bin/env python3
 """
-import sys
+Self-contained deterministic IFC4 BIM & MEP routing builder for dc_model (hall_seed000_d000).
+Uses only ifcopenshell==0.8.4, numpy, and Python standard library. No external image/file reads.
+"""
+import hashlib
+import math
 import os
-import json
+import sys
 import numpy as np
 import ifcopenshell
-import ifcopenshell.api.root
-import ifcopenshell.api.unit
-import ifcopenshell.api.context
-import ifcopenshell.api.spatial
-import ifcopenshell.api.aggregate
-import ifcopenshell.api.geometry
-import ifcopenshell.api.pset
+import ifcopenshell.api
+import ifcopenshell.guid
 
-OUT_PATH = sys.argv[1] if len(sys.argv) > 1 else "/filesystem/dc_model__hall_seed000_d000__mep_routing/output/model.ifc"
+ROOM_W_MM = 27000.0
+ROOM_D_MM = 21000.0
 
-# ==============================================================================
-# BAKED-IN DESIGN GEOMETRY FROM DRAWING SET (ALL DIMENSIONS IN MM)
-# ==============================================================================
-ROOM_X = 27000.0
-ROOM_Y = 21000.0
-TILE = 600.0
-SOFFIT_Z = 3600.0
-DEFLECTOR_Z = 3575.0
-SLAB_TOP_Z = -900.0
-ACCESS_FLOOR_THK = 35.0
-CLEAR_HEIGHT_Z = 2600.0
-SPRINKLER_STANDOFF = 460.0
-
-# Structural columns (A1, B1, C1, A2, B2, C2) - full height -900 to +3600
-COLUMNS = [
-    ("COL-A1", 8700.0, 8700.0, 600.0, 600.0),
-    ("COL-B1", 16500.0, 8700.0, 600.0, 600.0),
-    ("COL-C1", 24900.0, 8700.0, 600.0, 600.0),
-    ("COL-A2", 8700.0, 17100.0, 600.0, 600.0),
-    ("COL-B2", 16500.0, 17100.0, 600.0, 600.0),
-    ("COL-C2", 24900.0, 17100.0, 600.0, 600.0),
+SLABS = [
+    ("AccessFloor", "FLOOR", "AccessFloor", 0.0, 27000.0, 0.0, 21000.0, -35.0, 0.0),
+    ("CeilingSlab", "ROOF", "CeilingSlab", 0.0, 27000.0, 0.0, 21000.0, 3600.0, 3800.0),
 ]
 
-# Cabinet rows (A-601): (row_id, y_sw_mm, front_faces, bay_tokens)
-# Bay tokens: C1=600 rack, N1=800 rack, CU=600 in-row CRAH, SP=600 spare, -600=600 omitted, CA=1400 column aisle
-ROWS = [
-    ("A", 2400.0, "SOUTH", [("C1",4), ("CU",1), ("C1",3), ("N1",1), ("C1",3), ("CU",1), ("CA",1), ("C1",6), ("SP",1), ("CU",1), ("C1",5)]),
-    ("B", 5400.0, "NORTH", [("C1",4), ("CU",1), ("C1",5), ("N1",2), ("CU",1), ("CA",1), ("C1",7), ("SP",1), ("CU",1), ("C1",5)]),
-    ("C", 7800.0, "SOUTH", [("C1",3), ("CU",1), ("C1",6), ("-600",2), ("CU",1), ("CA",1), ("N1",1), ("C1",4), ("CU",1), ("SP",1), ("C1",1), ("-600",2), ("C1",3)]),
-    ("D", 10800.0, "NORTH", [("C1",4), ("CU",1), ("C1",3), ("N1",2), ("C1",2), ("CU",1), ("CA",1), ("C1",7), ("SP",1), ("CU",1), ("C1",5)]),
-    ("E", 13200.0, "SOUTH", [("C1",4), ("CU",1), ("C1",5), ("N1",1), ("C1",1), ("CU",1), ("CA",1), ("C1",6), ("SP",1), ("CU",1), ("C1",5)]),
-    ("F", 16200.0, "NORTH", [("C1",4), ("CU",1), ("C1",5), ("-600",2), ("CU",1), ("CA",1), ("N1",2), ("C1",5), ("SP",1), ("-600",1), ("CU",1), ("C1",4)]),
-]
+COLUMNS = [('COL-01', 8100.0, 8700.0, 8100.0, 8700.0, 0.0, 3600.0), ('COL-02', 16500.0, 17100.0, 8100.0, 8700.0, 0.0, 3600.0), ('COL-03', 24900.0, 25500.0, 8100.0, 8700.0, 0.0, 3600.0), ('COL-04', 8100.0, 8700.0, 16500.0, 17100.0, 0.0, 3600.0), ('COL-05', 16500.0, 17100.0, 16500.0, 17100.0, 0.0, 3600.0), ('COL-06', 24900.0, 25500.0, 16500.0, 17100.0, 0.0, 3600.0)]
 
-# Perimeter CRAHs (A-601 + M-101)
-PERIMETER_CRAHS = [
-    ("CRAH-01", 600.0, 0.0, 1200.0, 1200.0, 2200.0, "NORTH"),
-    ("CRAH-02", 9000.0, 0.0, 1200.0, 1200.0, 2200.0, "NORTH"),
-    ("CRAH-03", 16800.0, 0.0, 1200.0, 1200.0, 2200.0, "NORTH"),
-    ("CRAH-04", 25200.0, 0.0, 1200.0, 1200.0, 2200.0, "NORTH"),
-]
+RACKS = [('RACK-A01', 'C1', 'A', 'D05', 'South', 1800.0, 2400.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A02', 'C1', 'A', 'E05', 'South', 2400.0, 3000.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A03', 'C1', 'A', 'F05', 'South', 3000.0, 3600.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A04', 'C1', 'A', 'G05', 'South', 3600.0, 4200.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A05', 'C1', 'A', 'I05', 'South', 4800.0, 5400.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A06', 'C1', 'A', 'J05', 'South', 5400.0, 6000.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A07', 'C1', 'A', 'K05', 'South', 6000.0, 6600.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A08', 'N1', 'A', 'L05', 'South', 6600.0, 7400.0, 2400.0, 3600.0, 0.0, 2000.0, 12.0), ('RACK-A09', 'C1', 'A', 'M05', 'South', 7400.0, 8000.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A10', 'C1', 'A', 'N05', 'South', 8000.0, 8600.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A11', 'C1', 'A', 'O05', 'South', 8600.0, 9200.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A12', 'C1', 'A', 'T05', 'South', 11400.0, 12000.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A13', 'C1', 'A', 'U05', 'South', 12000.0, 12600.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A14', 'C1', 'A', 'V05', 'South', 12600.0, 13200.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A15', 'C1', 'A', 'W05', 'South', 13200.0, 13800.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A16', 'C1', 'A', 'X05', 'South', 13800.0, 14400.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A17', 'C1', 'A', 'Y05', 'South', 14400.0, 15000.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A18', 'C1', 'A', 'AB05', 'South', 16200.0, 16800.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A19', 'C1', 'A', 'AC05', 'South', 16800.0, 17400.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A20', 'C1', 'A', 'AD05', 'South', 17400.0, 18000.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A21', 'C1', 'A', 'AE05', 'South', 18000.0, 18600.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-A22', 'C1', 'A', 'AF05', 'South', 18600.0, 19200.0, 2400.0, 3600.0, 0.0, 2000.0, 8.0), ('RACK-B01', 'C1', 'B', 'D10', 'North', 1800.0, 2400.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B02', 'C1', 'B', 'E10', 'North', 2400.0, 3000.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B03', 'C1', 'B', 'F10', 'North', 3000.0, 3600.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B04', 'C1', 'B', 'G10', 'North', 3600.0, 4200.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B05', 'C1', 'B', 'I10', 'North', 4800.0, 5400.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B06', 'C1', 'B', 'J10', 'North', 5400.0, 6000.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B07', 'C1', 'B', 'K10', 'North', 6000.0, 6600.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B08', 'C1', 'B', 'L10', 'North', 6600.0, 7200.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B09', 'C1', 'B', 'M10', 'North', 7200.0, 7800.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B10', 'N1', 'B', 'N10', 'North', 7800.0, 8600.0, 5400.0, 6600.0, 0.0, 2000.0, 12.0), ('RACK-B11', 'N1', 'B', 'O10', 'North', 8600.0, 9400.0, 5400.0, 6600.0, 0.0, 2000.0, 12.0), ('RACK-B12', 'C1', 'B', 'T10', 'North', 11400.0, 12000.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B13', 'C1', 'B', 'U10', 'North', 12000.0, 12600.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B14', 'C1', 'B', 'V10', 'North', 12600.0, 13200.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B15', 'C1', 'B', 'W10', 'North', 13200.0, 13800.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B16', 'C1', 'B', 'X10', 'North', 13800.0, 14400.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B17', 'C1', 'B', 'Y10', 'North', 14400.0, 15000.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B18', 'C1', 'B', 'Z10', 'North', 15000.0, 15600.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B19', 'C1', 'B', 'AC10', 'North', 16800.0, 17400.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B20', 'C1', 'B', 'AD10', 'North', 17400.0, 18000.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B21', 'C1', 'B', 'AE10', 'North', 18000.0, 18600.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B22', 'C1', 'B', 'AF10', 'North', 18600.0, 19200.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-B23', 'C1', 'B', 'AG10', 'North', 19200.0, 19800.0, 5400.0, 6600.0, 0.0, 2000.0, 8.0), ('RACK-C01', 'C1', 'C', 'D14', 'South', 1800.0, 2400.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C02', 'C1', 'C', 'E14', 'South', 2400.0, 3000.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C03', 'C1', 'C', 'F14', 'South', 3000.0, 3600.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C04', 'C1', 'C', 'H14', 'South', 4200.0, 4800.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C05', 'C1', 'C', 'I14', 'South', 4800.0, 5400.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C06', 'C1', 'C', 'J14', 'South', 5400.0, 6000.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C07', 'C1', 'C', 'K14', 'South', 6000.0, 6600.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C08', 'C1', 'C', 'L14', 'South', 6600.0, 7200.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C09', 'C1', 'C', 'M14', 'South', 7200.0, 7800.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C10', 'N1', 'C', 'T14', 'South', 11400.0, 12200.0, 7800.0, 9000.0, 0.0, 2000.0, 12.0), ('RACK-C11', 'C1', 'C', 'U14', 'South', 12200.0, 12800.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C12', 'C1', 'C', 'V14', 'South', 12800.0, 13400.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C13', 'C1', 'C', 'W14', 'South', 13400.0, 14000.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C14', 'C1', 'C', 'X14', 'South', 14000.0, 14600.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C15', 'C1', 'C', 'AA14', 'South', 15800.0, 16400.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C16', 'C1', 'C', 'AD14', 'South', 17600.0, 18200.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C17', 'C1', 'C', 'AE14', 'South', 18200.0, 18800.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-C18', 'C1', 'C', 'AF14', 'South', 18800.0, 19400.0, 7800.0, 9000.0, 0.0, 2000.0, 8.0), ('RACK-D01', 'C1', 'D', 'D19', 'North', 1800.0, 2400.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D02', 'C1', 'D', 'E19', 'North', 2400.0, 3000.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D03', 'C1', 'D', 'F19', 'North', 3000.0, 3600.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D04', 'C1', 'D', 'G19', 'North', 3600.0, 4200.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D05', 'C1', 'D', 'I19', 'North', 4800.0, 5400.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D06', 'C1', 'D', 'J19', 'North', 5400.0, 6000.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D07', 'C1', 'D', 'K19', 'North', 6000.0, 6600.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D08', 'N1', 'D', 'L19', 'North', 6600.0, 7400.0, 10800.0, 12000.0, 0.0, 2000.0, 12.0), ('RACK-D09', 'N1', 'D', 'M19', 'North', 7400.0, 8200.0, 10800.0, 12000.0, 0.0, 2000.0, 12.0), ('RACK-D10', 'C1', 'D', 'N19', 'North', 8200.0, 8800.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D11', 'C1', 'D', 'O19', 'North', 8800.0, 9400.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D12', 'C1', 'D', 'T19', 'North', 11400.0, 12000.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D13', 'C1', 'D', 'U19', 'North', 12000.0, 12600.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D14', 'C1', 'D', 'V19', 'North', 12600.0, 13200.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D15', 'C1', 'D', 'W19', 'North', 13200.0, 13800.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D16', 'C1', 'D', 'X19', 'North', 13800.0, 14400.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D17', 'C1', 'D', 'Y19', 'North', 14400.0, 15000.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D18', 'C1', 'D', 'Z19', 'North', 15000.0, 15600.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D19', 'C1', 'D', 'AC19', 'North', 16800.0, 17400.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D20', 'C1', 'D', 'AD19', 'North', 17400.0, 18000.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D21', 'C1', 'D', 'AE19', 'North', 18000.0, 18600.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D22', 'C1', 'D', 'AF19', 'North', 18600.0, 19200.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-D23', 'C1', 'D', 'AG19', 'North', 19200.0, 19800.0, 10800.0, 12000.0, 0.0, 2000.0, 8.0), ('RACK-E01', 'C1', 'E', 'D23', 'South', 1800.0, 2400.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E02', 'C1', 'E', 'E23', 'South', 2400.0, 3000.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E03', 'C1', 'E', 'F23', 'South', 3000.0, 3600.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E04', 'C1', 'E', 'G23', 'South', 3600.0, 4200.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E05', 'C1', 'E', 'I23', 'South', 4800.0, 5400.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E06', 'C1', 'E', 'J23', 'South', 5400.0, 6000.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E07', 'C1', 'E', 'K23', 'South', 6000.0, 6600.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E08', 'C1', 'E', 'L23', 'South', 6600.0, 7200.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E09', 'C1', 'E', 'M23', 'South', 7200.0, 7800.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E10', 'N1', 'E', 'N23', 'South', 7800.0, 8600.0, 13200.0, 14400.0, 0.0, 2000.0, 12.0), ('RACK-E11', 'C1', 'E', 'O23', 'South', 8600.0, 9200.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E12', 'C1', 'E', 'T23', 'South', 11400.0, 12000.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E13', 'C1', 'E', 'U23', 'South', 12000.0, 12600.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E14', 'C1', 'E', 'V23', 'South', 12600.0, 13200.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E15', 'C1', 'E', 'W23', 'South', 13200.0, 13800.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E16', 'C1', 'E', 'X23', 'South', 13800.0, 14400.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E17', 'C1', 'E', 'Y23', 'South', 14400.0, 15000.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E18', 'C1', 'E', 'AB23', 'South', 16200.0, 16800.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E19', 'C1', 'E', 'AC23', 'South', 16800.0, 17400.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E20', 'C1', 'E', 'AD23', 'South', 17400.0, 18000.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E21', 'C1', 'E', 'AE23', 'South', 18000.0, 18600.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-E22', 'C1', 'E', 'AF23', 'South', 18600.0, 19200.0, 13200.0, 14400.0, 0.0, 2000.0, 8.0), ('RACK-F01', 'C1', 'F', 'D28', 'North', 1800.0, 2400.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F02', 'C1', 'F', 'E28', 'North', 2400.0, 3000.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F03', 'C1', 'F', 'F28', 'North', 3000.0, 3600.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F04', 'C1', 'F', 'G28', 'North', 3600.0, 4200.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F05', 'C1', 'F', 'I28', 'North', 4800.0, 5400.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F06', 'C1', 'F', 'J28', 'North', 5400.0, 6000.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F07', 'C1', 'F', 'K28', 'North', 6000.0, 6600.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F08', 'C1', 'F', 'L28', 'North', 6600.0, 7200.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F09', 'C1', 'F', 'M28', 'North', 7200.0, 7800.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F10', 'N1', 'F', 'T28', 'North', 11400.0, 12200.0, 16200.0, 17400.0, 0.0, 2000.0, 12.0), ('RACK-F11', 'N1', 'F', 'U28', 'North', 12200.0, 13000.0, 16200.0, 17400.0, 0.0, 2000.0, 12.0), ('RACK-F12', 'C1', 'F', 'V28', 'North', 13000.0, 13600.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F13', 'C1', 'F', 'W28', 'North', 13600.0, 14200.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F14', 'C1', 'F', 'X28', 'North', 14200.0, 14800.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F15', 'C1', 'F', 'Y28', 'North', 14800.0, 15400.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F16', 'C1', 'F', 'Z28', 'North', 15400.0, 16000.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F17', 'C1', 'F', 'AD28', 'North', 17800.0, 18400.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F18', 'C1', 'F', 'AE28', 'North', 18400.0, 19000.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F19', 'C1', 'F', 'AF28', 'North', 19000.0, 19600.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0), ('RACK-F20', 'C1', 'F', 'AG28', 'North', 19600.0, 20200.0, 16200.0, 17400.0, 0.0, 2000.0, 8.0)]
 
-# PDUs (A-601 + E-101)
-PDUS = [
-    ("PDU-01", 21000.0, 2400.0, 762.0, 813.0, 1959.0, "SOUTH"),
-    ("PDU-02", 21600.0, 6000.0, 762.0, 813.0, 1959.0, "NORTH"),
-    ("PDU-03", 21000.0, 8400.0, 762.0, 813.0, 1959.0, "SOUTH"),
-    ("PDU-04", 21600.0, 12000.0, 762.0, 813.0, 1959.0, "NORTH"),
-    ("PDU-05", 21000.0, 14400.0, 762.0, 813.0, 1959.0, "SOUTH"),
-    ("PDU-06", 21600.0, 16800.0, 762.0, 813.0, 1959.0, "NORTH"),
-]
+CRAHS = [('CRAH-A01', 'CU', 'A', 'H05', 'South', 4200.0, 4800.0, 2400.0, 3600.0, 0.0, 2000.0, 150.0), ('CRAH-A02', 'CU', 'A', 'P05', 'South', 9200.0, 9800.0, 2400.0, 3600.0, 0.0, 2000.0, 150.0), ('CRAH-A03', 'CU', 'A', 'AA05', 'South', 15600.0, 16200.0, 2400.0, 3600.0, 0.0, 2000.0, 150.0), ('CRAH-B01', 'CU', 'B', 'H10', 'North', 4200.0, 4800.0, 5400.0, 6600.0, 0.0, 2000.0, 150.0), ('CRAH-B02', 'CU', 'B', 'P10', 'North', 9400.0, 10000.0, 5400.0, 6600.0, 0.0, 2000.0, 150.0), ('CRAH-B03', 'CU', 'B', 'AB10', 'North', 16200.0, 16800.0, 5400.0, 6600.0, 0.0, 2000.0, 150.0), ('CRAH-C01', 'CU', 'C', 'G14', 'South', 3600.0, 4200.0, 7800.0, 9000.0, 0.0, 2000.0, 150.0), ('CRAH-C02', 'CU', 'C', 'P14', 'South', 9000.0, 9600.0, 7800.0, 9000.0, 0.0, 2000.0, 150.0), ('CRAH-C03', 'CU', 'C', 'Y14', 'South', 14600.0, 15200.0, 7800.0, 9000.0, 0.0, 2000.0, 150.0), ('CRAH-D01', 'CU', 'D', 'H19', 'North', 4200.0, 4800.0, 10800.0, 12000.0, 0.0, 2000.0, 150.0), ('CRAH-D02', 'CU', 'D', 'P19', 'North', 9400.0, 10000.0, 10800.0, 12000.0, 0.0, 2000.0, 150.0), ('CRAH-D03', 'CU', 'D', 'AB19', 'North', 16200.0, 16800.0, 10800.0, 12000.0, 0.0, 2000.0, 150.0), ('CRAH-E01', 'CU', 'E', 'H23', 'South', 4200.0, 4800.0, 13200.0, 14400.0, 0.0, 2000.0, 150.0), ('CRAH-E02', 'CU', 'E', 'P23', 'South', 9200.0, 9800.0, 13200.0, 14400.0, 0.0, 2000.0, 150.0), ('CRAH-E03', 'CU', 'E', 'AA23', 'South', 15600.0, 16200.0, 13200.0, 14400.0, 0.0, 2000.0, 150.0), ('CRAH-F01', 'CU', 'F', 'H28', 'North', 4200.0, 4800.0, 16200.0, 17400.0, 0.0, 2000.0, 150.0), ('CRAH-F02', 'CU', 'F', 'P28', 'North', 9000.0, 9600.0, 16200.0, 17400.0, 0.0, 2000.0, 150.0), ('CRAH-F03', 'CU', 'F', 'AC28', 'North', 17200.0, 17800.0, 16200.0, 17400.0, 0.0, 2000.0, 150.0), ('CRAH-01', 'CRAH', 'SouthWall', 'B01', 'North', 600.0, 1800.0, 0.0, 900.0, 0.0, 2000.0, 250.0), ('CRAH-02', 'CRAH', 'SouthWall', 'P01', 'North', 9000.0, 10200.0, 0.0, 900.0, 0.0, 2000.0, 250.0), ('CRAH-03', 'CRAH', 'SouthWall', 'AC01', 'North', 16800.0, 18000.0, 0.0, 900.0, 0.0, 2000.0, 250.0), ('CRAH-04', 'CRAH', 'SouthWall', 'AQ01', 'North', 25200.0, 26400.0, 0.0, 900.0, 0.0, 2000.0, 250.0)]
 
-# Containment roofs (A-602 + A-301): CAC-BC and CAC-DE
-CONTAINMENTS = [
-    ("CAC-BC", 1800.0, 6500.0, 18000.0, 1400.0, 2000.0, 2050.0),
-    ("CAC-DE", 1800.0, 11900.0, 18000.0, 1400.0, 2000.0, 2050.0),
-]
+PDUS = [('PDU-01', '', 'AJ05', 'North', 21000.0, 21762.0, 2400.0, 3213.0, 0.0, 1959.0, 225.0), ('PDU-02', '', 'AK10', 'North', 21600.0, 22362.0, 5787.0, 6600.0, 0.0, 1959.0, 225.0), ('PDU-03', '', 'AJ14', 'North', 21000.0, 21762.0, 7800.0, 8613.0, 0.0, 1959.0, 225.0), ('PDU-04', '', 'AK19', 'North', 21600.0, 22362.0, 11187.0, 12000.0, 0.0, 1959.0, 225.0), ('PDU-05', '', 'AJ23', 'North', 21000.0, 21762.0, 13200.0, 14013.0, 0.0, 1959.0, 225.0), ('PDU-06', '', 'AK28', 'North', 21600.0, 22362.0, 16587.0, 17400.0, 0.0, 1959.0, 225.0)]
 
-# Sprinkler heads (F-101): 63 ceiling heads + 16 in-aisle heads
-CEILING_XS = [1500.0, 4500.0, 7500.0, 10500.0, 13500.0, 16500.0, 19500.0, 22500.0, 25500.0]
-CEILING_YS = [1500.0, 4500.0, 7500.0, 10500.0, 13500.0, 16500.0, 19500.0]
-IN_AISLE_XS = [2300.0, 4767.0, 7233.0, 9700.0, 11900.0, 14367.0, 16833.0, 19300.0]
-IN_AISLE_YS = [7200.0, 12600.0]
+CONTAINMENT_ROOFS = [('CAC-BC-Roof-West', 'CAC-BC', 'West', 1800.0, 10200.0, 6500.0, 7900.0, 2000.0, 2055.5), ('CAC-BC-Roof-East', 'CAC-BC', 'East', 11400.0, 19800.0, 6500.0, 7900.0, 2000.0, 2055.5), ('CAC-DE-Roof-West', 'CAC-DE', 'West', 1800.0, 10200.0, 11900.0, 13300.0, 2000.0, 2055.5), ('CAC-DE-Roof-East', 'CAC-DE', 'East', 11400.0, 19800.0, 11900.0, 13300.0, 2000.0, 2055.5)]
+
+CONTAINMENT_DOORS = [('CAC-BC-Door-WestW', 'CAC-BC', 'West', 1740.0, 1800.0, 6600.0, 7800.0, 0.0, 2055.5), ('CAC-BC-Door-WestE', 'CAC-BC', 'West', 10200.0, 10260.0, 6600.0, 7800.0, 0.0, 2055.5), ('CAC-BC-Door-EastW', 'CAC-BC', 'East', 11340.0, 11400.0, 6600.0, 7800.0, 0.0, 2055.5), ('CAC-BC-Door-EastE', 'CAC-BC', 'East', 19800.0, 19860.0, 6600.0, 7800.0, 0.0, 2055.5), ('CAC-DE-Door-WestW', 'CAC-DE', 'West', 1740.0, 1800.0, 12000.0, 13200.0, 0.0, 2055.5), ('CAC-DE-Door-WestE', 'CAC-DE', 'West', 10200.0, 10260.0, 12000.0, 13200.0, 0.0, 2055.5), ('CAC-DE-Door-EastW', 'CAC-DE', 'East', 11340.0, 11400.0, 12000.0, 13200.0, 0.0, 2055.5), ('CAC-DE-Door-EastE', 'CAC-DE', 'East', 19800.0, 19860.0, 12000.0, 13200.0, 0.0, 2055.5)]
+
+SPRINKLERS = [('SPK-C01', 'Ceiling', 1500.0, 1500.0, 3574.6, 3600.0), ('SPK-C02', 'Ceiling', 4500.0, 1500.0, 3574.6, 3600.0), ('SPK-C03', 'Ceiling', 7500.0, 1500.0, 3574.6, 3600.0), ('SPK-C04', 'Ceiling', 10500.0, 1500.0, 3574.6, 3600.0), ('SPK-C05', 'Ceiling', 13500.0, 1500.0, 3574.6, 3600.0), ('SPK-C06', 'Ceiling', 16500.0, 1500.0, 3574.6, 3600.0), ('SPK-C07', 'Ceiling', 19500.0, 1500.0, 3574.6, 3600.0), ('SPK-C08', 'Ceiling', 22500.0, 1500.0, 3574.6, 3600.0), ('SPK-C09', 'Ceiling', 25500.0, 1500.0, 3574.6, 3600.0), ('SPK-C10', 'Ceiling', 1500.0, 4500.0, 3574.6, 3600.0), ('SPK-C11', 'Ceiling', 4500.0, 4500.0, 3574.6, 3600.0), ('SPK-C12', 'Ceiling', 7500.0, 4500.0, 3574.6, 3600.0), ('SPK-C13', 'Ceiling', 10500.0, 4500.0, 3574.6, 3600.0), ('SPK-C14', 'Ceiling', 13500.0, 4500.0, 3574.6, 3600.0), ('SPK-C15', 'Ceiling', 16500.0, 4500.0, 3574.6, 3600.0), ('SPK-C16', 'Ceiling', 19500.0, 4500.0, 3574.6, 3600.0), ('SPK-C17', 'Ceiling', 22500.0, 4500.0, 3574.6, 3600.0), ('SPK-C18', 'Ceiling', 25500.0, 4500.0, 3574.6, 3600.0), ('SPK-C19', 'Ceiling', 1500.0, 7500.0, 3574.6, 3600.0), ('SPK-C20', 'Ceiling', 4500.0, 7500.0, 3574.6, 3600.0), ('SPK-C21', 'Ceiling', 7500.0, 7500.0, 3574.6, 3600.0), ('SPK-C22', 'Ceiling', 10500.0, 7500.0, 3574.6, 3600.0), ('SPK-C23', 'Ceiling', 13500.0, 7500.0, 3574.6, 3600.0), ('SPK-C24', 'Ceiling', 16500.0, 7500.0, 3574.6, 3600.0), ('SPK-C25', 'Ceiling', 19500.0, 7500.0, 3574.6, 3600.0), ('SPK-C26', 'Ceiling', 22500.0, 7500.0, 3574.6, 3600.0), ('SPK-C27', 'Ceiling', 25500.0, 7500.0, 3574.6, 3600.0), ('SPK-C28', 'Ceiling', 1500.0, 10500.0, 3574.6, 3600.0), ('SPK-C29', 'Ceiling', 4500.0, 10500.0, 3574.6, 3600.0), ('SPK-C30', 'Ceiling', 7500.0, 10500.0, 3574.6, 3600.0), ('SPK-C31', 'Ceiling', 10500.0, 10500.0, 3574.6, 3600.0), ('SPK-C32', 'Ceiling', 13500.0, 10500.0, 3574.6, 3600.0), ('SPK-C33', 'Ceiling', 16500.0, 10500.0, 3574.6, 3600.0), ('SPK-C34', 'Ceiling', 19500.0, 10500.0, 3574.6, 3600.0), ('SPK-C35', 'Ceiling', 22500.0, 10500.0, 3574.6, 3600.0), ('SPK-C36', 'Ceiling', 25500.0, 10500.0, 3574.6, 3600.0), ('SPK-C37', 'Ceiling', 1500.0, 13500.0, 3574.6, 3600.0), ('SPK-C38', 'Ceiling', 4500.0, 13500.0, 3574.6, 3600.0), ('SPK-C39', 'Ceiling', 7500.0, 13500.0, 3574.6, 3600.0), ('SPK-C40', 'Ceiling', 10500.0, 13500.0, 3574.6, 3600.0), ('SPK-C41', 'Ceiling', 13500.0, 13500.0, 3574.6, 3600.0), ('SPK-C42', 'Ceiling', 16500.0, 13500.0, 3574.6, 3600.0), ('SPK-C43', 'Ceiling', 19500.0, 13500.0, 3574.6, 3600.0), ('SPK-C44', 'Ceiling', 22500.0, 13500.0, 3574.6, 3600.0), ('SPK-C45', 'Ceiling', 25500.0, 13500.0, 3574.6, 3600.0), ('SPK-C46', 'Ceiling', 1500.0, 16500.0, 3574.6, 3600.0), ('SPK-C47', 'Ceiling', 4500.0, 16500.0, 3574.6, 3600.0), ('SPK-C48', 'Ceiling', 7500.0, 16500.0, 3574.6, 3600.0), ('SPK-C49', 'Ceiling', 10500.0, 16500.0, 3574.6, 3600.0), ('SPK-C50', 'Ceiling', 13500.0, 16500.0, 3574.6, 3600.0), ('SPK-C51', 'Ceiling', 16440.0, 16470.0, 3574.6, 3600.0), ('SPK-C52', 'Ceiling', 19500.0, 16500.0, 3574.6, 3600.0), ('SPK-C53', 'Ceiling', 22500.0, 16500.0, 3574.6, 3600.0), ('SPK-C54', 'Ceiling', 25500.0, 16410.0, 3574.6, 3600.0), ('SPK-C55', 'Ceiling', 1500.0, 19500.0, 3574.6, 3600.0), ('SPK-C56', 'Ceiling', 4500.0, 19500.0, 3574.6, 3600.0), ('SPK-C57', 'Ceiling', 7500.0, 19500.0, 3574.6, 3600.0), ('SPK-C58', 'Ceiling', 10500.0, 19500.0, 3574.6, 3600.0), ('SPK-C59', 'Ceiling', 13500.0, 19500.0, 3574.6, 3600.0), ('SPK-C60', 'Ceiling', 16500.0, 19500.0, 3574.6, 3600.0), ('SPK-C61', 'Ceiling', 19500.0, 19500.0, 3574.6, 3600.0), ('SPK-C62', 'Ceiling', 22500.0, 19500.0, 3574.6, 3600.0), ('SPK-C63', 'Ceiling', 25500.0, 19500.0, 3574.6, 3600.0), ('SPK-A01', 'InAisle', 2300.0, 7200.0, 1890.0, 2000.0), ('SPK-A02', 'InAisle', 4766.7, 7200.0, 1890.0, 2000.0), ('SPK-A03', 'InAisle', 7233.3, 7200.0, 1890.0, 2000.0), ('SPK-A04', 'InAisle', 9700.0, 7200.0, 1890.0, 2000.0), ('SPK-A05', 'InAisle', 11900.0, 7200.0, 1890.0, 2000.0), ('SPK-A06', 'InAisle', 14366.7, 7200.0, 1890.0, 2000.0), ('SPK-A07', 'InAisle', 16833.3, 7200.0, 1890.0, 2000.0), ('SPK-A08', 'InAisle', 19300.0, 7200.0, 1890.0, 2000.0), ('SPK-A09', 'InAisle', 2300.0, 12600.0, 1890.0, 2000.0), ('SPK-A10', 'InAisle', 4766.7, 12600.0, 1890.0, 2000.0), ('SPK-A11', 'InAisle', 7233.3, 12600.0, 1890.0, 2000.0), ('SPK-A12', 'InAisle', 9700.0, 12600.0, 1890.0, 2000.0), ('SPK-A13', 'InAisle', 11900.0, 12600.0, 1890.0, 2000.0), ('SPK-A14', 'InAisle', 14366.7, 12600.0, 1890.0, 2000.0), ('SPK-A15', 'InAisle', 16833.3, 12600.0, 1890.0, 2000.0), ('SPK-A16', 'InAisle', 19300.0, 12600.0, 1890.0, 2000.0)]
+
+ROUTES = [('BW-CD', 'BW-1', 'Branch', 'X', 'rect', 0.0, 18700.0, 9836.0, 9964.0, 2600.0, 2747.0, 18700.0), ('BW-TRUNK-S', 'BW-1', 'Trunk', 'Y', 'rect', 1136.0, 1264.0, 4436.0, 9836.0, 2600.0, 2747.0, 5400.0), ('BW-TRUNK-N', 'BW-1', 'Trunk', 'Y', 'rect', 1136.0, 1264.0, 9964.0, 15364.0, 2600.0, 2747.0, 5400.0), ('BW-AB', 'BW-1', 'Branch', 'X', 'rect', 1264.0, 18700.0, 4436.0, 4564.0, 2600.0, 2747.0, 17436.0), ('BW-EF', 'BW-1', 'Branch', 'X', 'rect', 1264.0, 19100.0, 15236.0, 15364.0, 2600.0, 2747.0, 17836.0), ('CT-CD', 'CT-1', 'Branch', 'X', 'rect', 0.0, 18700.0, 9558.5, 10241.5, -200.0, -73.0, 18700.0), ('CT-TRUNK-S', 'CT-1', 'Trunk', 'Y', 'rect', 858.5, 1541.5, 4158.5, 9558.5, -200.0, -73.0, 5400.0), ('CT-TRUNK-N', 'CT-1', 'Trunk', 'Y', 'rect', 858.5, 1541.5, 10241.5, 15641.5, -200.0, -73.0, 5400.0), ('CT-AB', 'CT-1', 'Branch', 'X', 'rect', 1541.5, 18700.0, 4158.5, 4841.5, -200.0, -73.0, 17158.5), ('CT-EF', 'CT-1', 'Branch', 'X', 'rect', 1541.5, 19100.0, 14958.5, 15641.5, -200.0, -73.0, 17558.5), ('CHW-CD', 'CHW-1', 'Branch', 'X', 'pipe', 0.0, 18700.0, 9815.85, 9984.15, -584.15, -415.85, 18700.0), ('CHW-TRUNK-N', 'CHW-1', 'Trunk', 'Y', 'pipe', 1115.85, 1284.15, 9984.15, 15384.15, -584.15, -415.85, 5400.0), ('CHW-TRUNK-S1', 'CHW-1', 'Trunk', 'Y', 'pipe', 1115.85, 1284.15, 4584.15, 9815.85, -584.15, -415.85, 5231.7), ('CHW-AB', 'CHW-1', 'Branch', 'X', 'pipe', 1115.85, 18700.0, 4415.85, 4584.15, -584.15, -415.85, 17584.15), ('CHW-TRUNK-S2', 'CHW-1', 'Trunk', 'Y', 'pipe', 1115.85, 1284.15, 365.85, 4415.85, -584.15, -415.85, 4050.0), ('CHW-SOUTH', 'CHW-1', 'Branch', 'X', 'pipe', 1284.15, 25200.0, 365.85, 534.15, -584.15, -415.85, 23915.85), ('CHW-EF', 'CHW-1', 'Branch', 'X', 'pipe', 1284.15, 19100.0, 15215.85, 15384.15, -584.15, -415.85, 17815.85)]
 
 
-def make_matrix(cx_mm, cy_mm, cz_mm, yaw_deg=0.0):
-    th = np.deg2rad(yaw_deg)
-    c, s = np.cos(th), np.sin(th)
-    m = np.eye(4, dtype=float)
-    m[0, 0], m[0, 1] = c, -s
-    m[1, 0], m[1, 1] = s, c
-    m[0, 3] = cx_mm / 1000.0
-    m[1, 3] = cy_mm / 1000.0
-    m[2, 3] = cz_mm / 1000.0
-    return m
+def det_guid(key: str) -> str:
+    h = hashlib.md5(key.encode("utf-8")).hexdigest()
+    return ifcopenshell.guid.compress(h)
 
 
-def add_box_element(f, storey, ctx, ifc_class, predefined_type, object_type, name,
-                    cx_mm, cy_mm, z_bot_mm, dx_mm, dy_mm, dz_mm, yaw_deg=0.0, psets=None):
-    elem = ifcopenshell.api.root.create_entity(f, ifc_class=ifc_class, predefined_type=predefined_type, name=name)
-    if object_type:
-        elem.ObjectType = object_type
-    ifcopenshell.api.spatial.assign_container(f, products=[elem], relating_structure=storey)
-    ifcopenshell.api.geometry.edit_object_placement(f, product=elem, matrix=make_matrix(cx_mm, cy_mm, z_bot_mm, yaw_deg), is_si=True)
-    # 2D profile points only (centered at local origin)
-    hx, hy = dx_mm / 2.0, dy_mm / 2.0
-    pts = [f.create_entity("IfcCartesianPoint", Coordinates=(float(x), float(y)))
-           for x, y in [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy), (-hx, -hy)]]
-    poly = f.create_entity("IfcPolyline", Points=pts)
-    prof = f.create_entity("IfcArbitraryClosedProfileDef", ProfileType="AREA", OuterCurve=poly)
-    pos = f.create_entity("IfcAxis2Placement3D",
-                          Location=f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0)))
-    ext = f.create_entity("IfcExtrudedAreaSolid", SweptArea=prof, Position=pos,
-                          ExtrudedDirection=f.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0)),
-                          Depth=float(dz_mm))
-    rep = f.create_entity("IfcShapeRepresentation", ContextOfItems=ctx, RepresentationIdentifier="Body",
-                          RepresentationType="SweptSolid", Items=[ext])
-    prod_rep = f.create_entity("IfcProductDefinitionShape", Representations=[rep])
-    elem.Representation = prod_rep
-    if psets:
-        for pset_name, props in psets.items():
-            ps = ifcopenshell.api.pset.add_pset(f, product=elem, name=pset_name)
-            ifcopenshell.api.pset.edit_pset(f, pset=ps, properties=props)
-    return elem
+def make_mat_z(cx_mm: float, cy_mm: float, z0_mm: float, facing_deg: float = 0.0) -> np.ndarray:
+    """Placement 4x4 matrix with translation in METRES and Z rotation about local origin."""
+    th = math.radians(facing_deg)
+    c, s = math.cos(th), math.sin(th)
+    M = np.eye(4, dtype=float)
+    M[0, 0], M[0, 1] = c, -s
+    M[1, 0], M[1, 1] = s, c
+    M[0, 3] = cx_mm / 1000.0
+    M[1, 3] = cy_mm / 1000.0
+    M[2, 3] = z0_mm / 1000.0
+    return M
 
 
-def add_cylinder_element(f, storey, ctx, ifc_class, predefined_type, object_type, name,
-                         p1_mm, p2_mm, od_mm, psets=None):
-    p1 = np.array(p1_mm, dtype=float)
-    p2 = np.array(p2_mm, dtype=float)
-    vec = p2 - p1
-    length = float(np.linalg.norm(vec))
-    if length < 1e-3:
-        return None
-    elem = ifcopenshell.api.root.create_entity(f, ifc_class=ifc_class, predefined_type=predefined_type, name=name)
-    if object_type:
-        elem.ObjectType = object_type
-    ifcopenshell.api.spatial.assign_container(f, products=[elem], relating_structure=storey)
-    z_dir = vec / length
-    if abs(z_dir[2]) < 0.99:
-        up = np.array([0.0, 0.0, 1.0])
+def make_mat_axis(axis: str, x0: float, x1: float, y0: float, y1: float, z0: float, z1: float) -> np.ndarray:
+    """Right-handed placement matrix (translation in METRES) aligning local +Z along X, Y, or Z."""
+    M = np.eye(4, dtype=float)
+    cx = 0.5 * (x0 + x1)
+    cy = 0.5 * (y0 + y1)
+    cz = 0.5 * (z0 + z1)
+    if axis == "X":
+        M[:3, :3] = np.array([
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ], dtype=float)
+        M[0, 3], M[1, 3], M[2, 3] = x0 / 1000.0, cy / 1000.0, cz / 1000.0
+    elif axis == "Y":
+        M[:3, :3] = np.array([
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0],
+        ], dtype=float)
+        M[0, 3], M[1, 3], M[2, 3] = cx / 1000.0, y0 / 1000.0, cz / 1000.0
     else:
-        up = np.array([1.0, 0.0, 0.0])
-    x_dir = np.cross(up, z_dir); x_dir /= np.linalg.norm(x_dir)
-    y_dir = np.cross(z_dir, x_dir)
-    m = np.eye(4, dtype=float)
-    m[:3, 0] = x_dir
-    m[:3, 1] = y_dir
-    m[:3, 2] = z_dir
-    m[:3, 3] = p1 / 1000.0
-    ifcopenshell.api.geometry.edit_object_placement(f, product=elem, matrix=m, is_si=True)
-    prof = f.create_entity("IfcCircleProfileDef", ProfileType="AREA", Radius=float(od_mm / 2.0))
-    pos = f.create_entity("IfcAxis2Placement3D",
-                          Location=f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0)))
-    ext = f.create_entity("IfcExtrudedAreaSolid", SweptArea=prof, Position=pos,
-                          ExtrudedDirection=f.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0)),
-                          Depth=float(length))
-    rep = f.create_entity("IfcShapeRepresentation", ContextOfItems=ctx, RepresentationIdentifier="Body",
-                          RepresentationType="SweptSolid", Items=[ext])
-    elem.Representation = f.create_entity("IfcProductDefinitionShape", Representations=[rep])
-    if psets:
-        for pset_name, props in psets.items():
-            ps = ifcopenshell.api.pset.add_pset(f, product=elem, name=pset_name)
-            ifcopenshell.api.pset.edit_pset(f, pset=ps, properties=props)
-    return elem
+        M[0, 3], M[1, 3], M[2, 3] = cx / 1000.0, cy / 1000.0, z0 / 1000.0
+    return M
 
 
-def add_rect_segment(f, storey, ctx, ifc_class, predefined_type, object_type, name,
-                     p1_mm, p2_mm, width_mm, height_mm, psets=None):
-    p1 = np.array(p1_mm, dtype=float)
-    p2 = np.array(p2_mm, dtype=float)
-    vec = p2 - p1
-    length = float(np.linalg.norm(vec))
-    if length < 1e-3:
-        return None
-    elem = ifcopenshell.api.root.create_entity(f, ifc_class=ifc_class, predefined_type=predefined_type, name=name)
-    if object_type:
-        elem.ObjectType = object_type
-    ifcopenshell.api.spatial.assign_container(f, products=[elem], relating_structure=storey)
-    z_dir = vec / length
-    # Keep height along global Z for horizontal runs, and along global Y for vertical runs
-    if abs(z_dir[2]) < 0.99:
-        y_dir = np.array([0.0, 0.0, 1.0])
-        x_dir = np.cross(y_dir, z_dir); x_dir /= np.linalg.norm(x_dir)
-    else:
-        y_dir = np.array([0.0, 1.0, 0.0])
-        x_dir = np.cross(y_dir, z_dir); x_dir /= np.linalg.norm(x_dir)
-    m = np.eye(4, dtype=float)
-    m[:3, 0] = x_dir
-    m[:3, 1] = y_dir
-    m[:3, 2] = z_dir
-    m[:3, 3] = p1 / 1000.0
-    ifcopenshell.api.geometry.edit_object_placement(f, product=elem, matrix=m, is_si=True)
-    hx, hy = width_mm / 2.0, height_mm / 2.0
-    pts = [f.create_entity("IfcCartesianPoint", Coordinates=(float(x), float(y)))
-           for x, y in [(-hx, -hy), (hx, -hy), (hx, hy), (-hx, hy), (-hx, -hy)]]
-    poly = f.create_entity("IfcPolyline", Points=pts)
-    prof = f.create_entity("IfcArbitraryClosedProfileDef", ProfileType="AREA", OuterCurve=poly)
-    pos = f.create_entity("IfcAxis2Placement3D",
-                          Location=f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0)))
-    ext = f.create_entity("IfcExtrudedAreaSolid", SweptArea=prof, Position=pos,
-                          ExtrudedDirection=f.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0)),
-                          Depth=float(length))
-    rep = f.create_entity("IfcShapeRepresentation", ContextOfItems=ctx, RepresentationIdentifier="Body",
-                          RepresentationType="SweptSolid", Items=[ext])
-    elem.Representation = f.create_entity("IfcProductDefinitionShape", Representations=[rep])
-    if psets:
-        for pset_name, props in psets.items():
-            ps = ifcopenshell.api.pset.add_pset(f, product=elem, name=pset_name)
-            ifcopenshell.api.pset.edit_pset(f, pset=ps, properties=props)
-    return elem
+def add_extruded_rect(f, body, elem, width_mm: float, depth_mm: float, height_mm: float, M: np.ndarray) -> None:
+    p2d = f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0))
+    pos2d = f.create_entity("IfcAxis2Placement2D", Location=p2d)
+    prof = f.create_entity("IfcRectangleProfileDef", ProfileType="AREA", Position=pos2d, XDim=float(width_mm), YDim=float(depth_mm))
+    p3d = f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0))
+    d_z = f.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0))
+    d_x = f.create_entity("IfcDirection", DirectionRatios=(1.0, 0.0, 0.0))
+    pos3d = f.create_entity("IfcAxis2Placement3D", Location=p3d, Axis=d_z, RefDirection=d_x)
+    solid = f.create_entity("IfcExtrudedAreaSolid", SweptArea=prof, Position=pos3d, ExtrudedDirection=d_z, Depth=float(height_mm))
+    rep = f.create_entity("IfcShapeRepresentation", ContextOfItems=body, RepresentationIdentifier="Body", RepresentationType="SweptSolid", Items=[solid])
+    ifcopenshell.api.run("geometry.assign_representation", f, product=elem, representation=rep)
+    ifcopenshell.api.run("geometry.edit_object_placement", f, product=elem, matrix=M)
 
 
-def build_model():
+def add_extruded_circle(f, body, elem, radius_mm: float, height_mm: float, M: np.ndarray) -> None:
+    p2d = f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0))
+    pos2d = f.create_entity("IfcAxis2Placement2D", Location=p2d)
+    prof = f.create_entity("IfcCircleProfileDef", ProfileType="AREA", Position=pos2d, Radius=float(radius_mm))
+    p3d = f.create_entity("IfcCartesianPoint", Coordinates=(0.0, 0.0, 0.0))
+    d_z = f.create_entity("IfcDirection", DirectionRatios=(0.0, 0.0, 1.0))
+    d_x = f.create_entity("IfcDirection", DirectionRatios=(1.0, 0.0, 0.0))
+    pos3d = f.create_entity("IfcAxis2Placement3D", Location=p3d, Axis=d_z, RefDirection=d_x)
+    solid = f.create_entity("IfcExtrudedAreaSolid", SweptArea=prof, Position=pos3d, ExtrudedDirection=d_z, Depth=float(height_mm))
+    rep = f.create_entity("IfcShapeRepresentation", ContextOfItems=body, RepresentationIdentifier="Body", RepresentationType="SweptSolid", Items=[solid])
+    ifcopenshell.api.run("geometry.assign_representation", f, product=elem, representation=rep)
+    ifcopenshell.api.run("geometry.edit_object_placement", f, product=elem, matrix=M)
+
+
+def add_pset(f, elem, pset_name: str, props: dict) -> None:
+    pset = ifcopenshell.api.run("pset.add_pset", f, product=elem, name=pset_name)
+    ifcopenshell.api.run("pset.edit_pset", f, pset=pset, properties=props)
+
+
+def build_model(out_path: str) -> None:
     f = ifcopenshell.file(schema="IFC4")
-    proj = ifcopenshell.api.root.create_entity(f, ifc_class="IfcProject", name="DataHall_seed000_d000")
-    ifcopenshell.api.unit.assign_unit(f, length={"is_metric": True, "raw": "MILLIMETRE"})
-    ctx3d = ifcopenshell.api.context.add_context(f, context_type="Model")
-    body = ifcopenshell.api.context.add_context(f, context_type="Model", context_identifier="Body",
-                                                 target_view="MODEL_VIEW", parent=ctx3d)
+    project = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcProject", name="dc_model")
+    project.GlobalId = det_guid("Project:dc_model")
+    ifcopenshell.api.run("unit.assign_unit", f, length={"is_metric": True, "raw": "MILLIMETRE"})
 
-    site = ifcopenshell.api.root.create_entity(f, ifc_class="IfcSite", name="Site")
-    bldg = ifcopenshell.api.root.create_entity(f, ifc_class="IfcBuilding", name="DataHallBuilding")
-    storey = ifcopenshell.api.root.create_entity(f, ifc_class="IfcBuildingStorey", name="DataHall")
-    ifcopenshell.api.aggregate.assign_object(f, products=[site], relating_object=proj)
-    ifcopenshell.api.aggregate.assign_object(f, products=[bldg], relating_object=site)
-    ifcopenshell.api.aggregate.assign_object(f, products=[storey], relating_object=bldg)
+    ctx = ifcopenshell.api.run("context.add_context", f, context_type="Model")
+    body = ifcopenshell.api.run(
+        "context.add_context", f,
+        context_type="Model", context_identifier="Body", target_view="MODEL_VIEW", parent=ctx
+    )
 
-    # Slabs (structural slab -1200..-900, access floor -35..0, soffit +3600..+3850)
-    add_box_element(f, storey, body, "IfcSlab", "BASESLAB", "StructuralSlab", "StructuralSlab",
-                    ROOM_X/2, ROOM_Y/2, -1200.0, ROOM_X, ROOM_Y, 300.0)
-    add_box_element(f, storey, body, "IfcSlab", "FLOOR", "AccessFloor", "AccessFloor",
-                    ROOM_X/2, ROOM_Y/2, -35.0, ROOM_X, ROOM_Y, 35.0)
-    add_box_element(f, storey, body, "IfcSlab", "ROOF", "CeilingSoffit", "CeilingSoffit",
-                    ROOM_X/2, ROOM_Y/2, SOFFIT_Z, ROOM_X, ROOM_Y, 250.0)
+    site = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcSite", name="DataCenter_Site")
+    site.GlobalId = det_guid("Site:DataCenter_Site")
+    building = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcBuilding", name="Hall_Seed000_D000")
+    building.GlobalId = det_guid("Building:Hall_Seed000_D000")
+    storey = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcBuildingStorey", name="Level_01")
+    storey.GlobalId = det_guid("Storey:Level_01")
+    storey.Elevation = 0.0
 
-    # Structural columns
-    for cid, cx, cy, dx, dy in COLUMNS:
-        add_box_element(f, storey, body, "IfcColumn", "COLUMN", "StructuralColumn", cid,
-                        cx, cy, SLAB_TOP_Z, dx, dy, SOFFIT_Z - SLAB_TOP_Z,
-                        psets={"Pset_DCM_Column": {"ColumnID": cid, "Width_mm": dx, "Depth_mm": dy}})
+    ifcopenshell.api.run("aggregate.assign_object", f, relating_object=project, products=[site])
+    ifcopenshell.api.run("aggregate.assign_object", f, relating_object=site, products=[building])
+    ifcopenshell.api.run("aggregate.assign_object", f, relating_object=building, products=[storey])
 
-    # Racks and In-row CRAHs
-    row_ranges = {}
-    in_row_crahs = []
-    for row_id, y_sw, faces, tokens in ROWS:
-        x_cur = 1800.0
-        rack_num = 1
-        crah_num = 1
-        yaw = 180.0 if faces == "SOUTH" else 0.0
-        for tok, count in tokens:
-            for _ in range(count):
-                if tok in ("C1", "N1"):
-                    w = 600.0 if tok == "C1" else 800.0
-                    rname = f"RACK-{row_id}{rack_num:02d}"
-                    add_box_element(f, storey, body, "IfcFurniture", "USERDEFINED", "Rack", rname,
-                                    x_cur + w/2.0, y_sw + 600.0, 0.0, w, 1200.0, 2000.0, yaw_deg=yaw,
-                                    psets={"Pset_DCM_Rack": {"Row": row_id, "Type": tok, "FrontFaces": faces, "Power_kW": 8.0}})
-                    rack_num += 1
-                    x_cur += w
-                elif tok == "CU":
-                    cname = f"CRAH-{row_id}{crah_num:02d}"
-                    add_box_element(f, storey, body, "IfcUnitaryEquipment", "AIRHANDLER", "CRAH", cname,
-                                    x_cur + 300.0, y_sw + 600.0, 0.0, 600.0, 1200.0, 2000.0, yaw_deg=yaw,
-                                    psets={"Pset_DCM_CRAH": {"CRAH_ID": cname, "Type": "InRow", "Row": row_id}})
-                    in_row_crahs.append((cname, x_cur + 300.0, y_sw + 600.0))
-                    crah_num += 1
-                    x_cur += 600.0
-                elif tok in ("SP", "-600"):
-                    x_cur += 600.0
-                elif tok == "CA":
-                    x_cur += 1400.0
-        row_ranges[row_id] = (1800.0, x_cur, y_sw + 600.0)
+    products = []
+    sys_members = {"CT-1": [], "BW-1": [], "CHW-1": []}
 
-    # Perimeter CRAHs
-    for cname, x_sw, y_sw, dx, dy, dz, faces in PERIMETER_CRAHS:
-        add_box_element(f, storey, body, "IfcUnitaryEquipment", "AIRHANDLER", "CRAH", cname,
-                        x_sw + dx/2.0, y_sw + dy/2.0, 0.0, dx, dy, dz,
-                        psets={"Pset_DCM_CRAH": {"CRAH_ID": cname, "Type": "Perimeter", "FrontFaces": faces}})
+    for name, predef, obj_type, x0, x1, y0, y1, z0, z1 in SLABS:
+        el = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcSlab", predefined_type=predef, name=name)
+        el.GlobalId = det_guid(f"Slab:{name}")
+        el.ObjectType = obj_type
+        el.Tag = name
+        M = make_mat_z(0.5 * (x0 + x1), 0.5 * (y0 + y1), z0, 0.0)
+        add_extruded_rect(f, body, el, x1 - x0, y1 - y0, z1 - z0, M)
+        add_pset(f, el, "Pset_DCM_Structure", {
+            "Category": obj_type,
+            "BottomElevation_mm": float(z0),
+            "TopElevation_mm": float(z1),
+            "Thickness_mm": float(z1 - z0),
+        })
+        products.append(el)
 
-    # PDUs
-    for pname, x_sw, y_sw, dx, dy, dz, faces in PDUS:
-        yaw = 180.0 if faces == "SOUTH" else 0.0
-        add_box_element(f, storey, body, "IfcElectricDistributionBoard", "DISTRIBUTIONBOARD", "PDU", pname,
-                        x_sw + dx/2.0, y_sw + dy/2.0, 0.0, dx, dy, dz, yaw_deg=yaw,
-                        psets={"Pset_DCM_PDU": {"PDU_ID": pname, "Rating_kVA": 225.0, "FrontFaces": faces}})
+    for tag, x0, x1, y0, y1, z0, z1 in COLUMNS:
+        el = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcColumn", predefined_type="COLUMN", name=tag)
+        el.GlobalId = det_guid(f"Col:{tag}")
+        el.ObjectType = "StructuralColumn"
+        el.Tag = tag
+        M = make_mat_z(0.5 * (x0 + x1), 0.5 * (y0 + y1), z0, 0.0)
+        add_extruded_rect(f, body, el, x1 - x0, y1 - y0, z1 - z0, M)
+        add_pset(f, el, "Pset_DCM_Structure", {
+            "Category": "StructuralColumn",
+            "Width_mm": float(x1 - x0),
+            "Depth_mm": float(y1 - y0),
+            "Height_mm": float(z1 - z0),
+        })
+        products.append(el)
 
-    # Containments
-    for cname, x_sw, y_sw, dx, dy, z_bot, z_top in CONTAINMENTS:
-        add_box_element(f, storey, body, "IfcCovering", "CEILING", "Containment", cname,
-                        x_sw + dx/2.0, y_sw + dy/2.0, z_bot, dx, dy, z_top - z_bot,
-                        psets={"Pset_DCM_Containment": {"ContainmentID": cname, "RoofWidth_mm": dy}})
+    for tag, rtype, row, tile_addr, facing, x0, x1, y0, y1, z0, z1, pwr in RACKS:
+        el = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcFurniture", predefined_type="USERDEFINED", name=tag)
+        el.GlobalId = det_guid(f"Rack:{tag}")
+        el.ObjectType = "Rack"
+        el.Tag = tag
+        deg = 180.0 if facing == "South" else 0.0
+        M = make_mat_z(0.5 * (x0 + x1), 0.5 * (y0 + y1), z0, deg)
+        add_extruded_rect(f, body, el, x1 - x0, y1 - y0, z1 - z0, M)
+        add_pset(f, el, "Pset_DCM_Equipment", {
+            "ServiceCategory": "Cabinet",
+            "Type": rtype,
+            "Row": row,
+            "TileAddress": tile_addr,
+            "Facing": facing,
+            "FacingAngle_deg": float(deg),
+            "Width_mm": float(x1 - x0),
+            "Depth_mm": float(y1 - y0),
+            "Height_mm": float(z1 - z0),
+            "Power_kW": float(pwr),
+        })
+        products.append(el)
 
-    # Sprinkler heads
-    idx_s = 1
-    for cx in CEILING_XS:
-        for cy in CEILING_YS:
-            add_box_element(f, storey, body, "IfcFireSuppressionTerminal", "SPRINKLER", "CeilingSprinkler", f"SPR-C{idx_s:02d}",
-                            cx, cy, DEFLECTOR_Z, 50.0, 50.0, 25.0,
-                            psets={"Pset_DCM_Sprinkler": {"Type": "Ceiling", "Deflector_Z_mm": DEFLECTOR_Z, "Standoff_mm": SPRINKLER_STANDOFF}})
-            idx_s += 1
-    idx_a = 1
-    for cx in IN_AISLE_XS:
-        for cy in IN_AISLE_YS:
-            add_box_element(f, storey, body, "IfcFireSuppressionTerminal", "SPRINKLER", "InAisleSprinkler", f"SPR-A{idx_a:02d}",
-                            cx, cy, 1975.0, 50.0, 50.0, 25.0,
-                            psets={"Pset_DCM_Sprinkler": {"Type": "InAisle", "Deflector_Z_mm": 1975.0, "Standoff_mm": SPRINKLER_STANDOFF}})
-            idx_a += 1
+    for tag, ctype, row, tile_addr, facing, x0, x1, y0, y1, z0, z1, cool in CRAHS:
+        el = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcUnitaryEquipment", predefined_type="AIRCONDITIONINGUNIT", name=tag)
+        el.GlobalId = det_guid(f"CRAH:{tag}")
+        el.ObjectType = "CRAH"
+        el.Tag = tag
+        deg = 180.0 if facing == "South" else 0.0
+        M = make_mat_z(0.5 * (x0 + x1), 0.5 * (y0 + y1), z0, deg)
+        add_extruded_rect(f, body, el, x1 - x0, y1 - y0, z1 - z0, M)
+        add_pset(f, el, "Pset_DCM_Equipment", {
+            "ServiceCategory": "CRAH",
+            "Type": ctype,
+            "Row": row,
+            "TileAddress": tile_addr,
+            "Facing": facing,
+            "FacingAngle_deg": float(deg),
+            "Width_mm": float(x1 - x0),
+            "Depth_mm": float(y1 - y0),
+            "Height_mm": float(z1 - z0),
+            "Cooling_kW": float(cool),
+        })
+        products.append(el)
 
-    # ==========================================================================
-    # OVERHEAD & UNDER-FLOOR ROUTING (V1 BASELINE - CLASH-FREE & CONNECTED)
-    # Corridor X = 1200.0 (west aisle, clear of 1500 ceiling sprinkler heads? Wait: 1500 heads -> keep west header at X=900!)
-    # Check overhead Z band: [2600, 3115] -> 515 mm available!
-    # Check Y corridors: rows are at Y_center:
-    # A: 3000, B: 6000, C: 8400, D: 11400, E: 13800, F: 16800.
-    # Ceiling sprinkler Ys: 1500, 4500, 7500, 10500, 13500, 16500, 19500!
-    # Notice: Row centres A(3000), B(6000), C(8400), D(11400), E(13800), F(16800) are ALL clear of ceiling sprinkler Ys (4500, 7500, 10500, 13500, 16500) EXCEPT check width of CT-1 (683mm -> +/-341.5mm):
-    # At Y=16800, 16800 - 341.5 = 16458.5 overlaps Y=16500! So offset CT-1 slightly or route CT-1 at Y_row or inside clear lanes!
-    # Let's place V1 clean tiers:
-    # - CT-1 (683x127): Z_center = 2700 (Z=[2636.5, 2763.5], >= 2600 clear!)
-    # - BW-1 (128x147): Z_center = 2950 (Z=[2876.5, 3023.5]) -> wait: 2876.5 - 2763.5 = 113mm < 300mm!
-    #   WAIT! Use horizontal Y offset of >= 300mm between CT-1 and BW-1 (say BW-1 at Y_row - 550 or +550) OR put CT-1/BW-1 in separate Z/Y lanes!
-    #   Even better: row depth is 1200mm (Y_center +/- 600)!
-    #   Put CT-1 centered at Y_row (or shifted away from sprinkler head!) and BW-1 shifted by 700mm (or put CT-1 at Z=2700 and BW-1 at Z=3040 -> 3040-73.5 - (2700+63.5) = 203mm; so horizontal separation >= 300mm is trivial!).
-    # ==========================================================================
-    # V1 Baseline Routing (all axis-aligned segments):
-    # Entry at X=0, Y=9900
-    # 1. Telecom Tray CT-1 (683 x 127), Z_c = 2700 (above 2600 clear)
-    #    Main spine along X=700 (clear of X=1500 sprinklers and X=1800 racks!) from Y=3000 to Y=16900
-    ct_segs = [
-        ((0.0, 9900.0, 2700.0), (700.0, 9900.0, 2700.0)),
-        ((700.0, 3000.0, 2700.0), (700.0, 17100.0, 2700.0)),
-    ]
-    # Branch along each row at safe Y away from ceiling sprinklers (1500,4500,7500,10500,13500,16500,19500)
-    # Row Y_centers: A=3000, B=6000, C=8400, D=11400, E=13800, F=17100 (Wait: Row F is 16200..17400, so Y=17000 keeps 17000-341.5=16658.5 > 16500!)
-    # Row E is 13200..14400 -> Y=14000 keeps 14000-341.5=13658.5 > 13500!
-    # Row C is 7800..9000 -> Y=8400 keeps [8058.5, 8741.5] clear of 7500 & 10500!
-    ct_row_ys = {"A": 3000.0, "B": 6000.0, "C": 8400.0, "D": 11400.0, "E": 14000.0, "F": 17100.0}
-    for rid, y_c in ct_row_ys.items():
-        x_end = row_ranges[rid][1]
-        ct_segs.append(((700.0, y_c, 2700.0), (x_end, y_c, 2700.0)))
+    for tag, row, tile_addr, facing, x0, x1, y0, y1, z0, z1, kva in PDUS:
+        el = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcElectricDistributionBoard", predefined_type="DISTRIBUTIONBOARD", name=tag)
+        el.GlobalId = det_guid(f"PDU:{tag}")
+        el.ObjectType = "PDU"
+        el.Tag = tag
+        deg = 180.0 if facing == "South" else 0.0
+        M = make_mat_z(0.5 * (x0 + x1), 0.5 * (y0 + y1), z0, deg)
+        add_extruded_rect(f, body, el, x1 - x0, y1 - y0, z1 - z0, M)
+        add_pset(f, el, "Pset_DCM_Equipment", {
+            "ServiceCategory": "PDU",
+            "Type": "PDU",
+            "Row": row,
+            "TileAddress": tile_addr,
+            "Facing": facing,
+            "FacingAngle_deg": float(deg),
+            "Width_mm": float(x1 - x0),
+            "Depth_mm": float(y1 - y0),
+            "Height_mm": float(z1 - z0),
+            "Rating_kVA": float(kva),
+            "DedicatedSpaceTop_mm": 3600.0,
+        })
+        products.append(el)
 
-    for i, (p1, p2) in enumerate(ct_segs, 1):
-        add_rect_segment(f, storey, body, "IfcCableCarrierSegment", "CABLETRAYSEGMENT", "CableTray",
-                         f"CT-1-{i:02d}", p1, p2, 683.0, 127.0,
-                         psets={"Pset_DCM_Routing": {"Service": "Telecom", "Profile": "CT-1", "Tier_Z_mm": p1[2]}})
+    for name, aisle, side, x0, x1, y0, y1, z0, z1 in CONTAINMENT_ROOFS:
+        el = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcPlate", predefined_type="USERDEFINED", name=name)
+        el.GlobalId = det_guid(f"Roof:{name}")
+        el.ObjectType = "ContainmentRoof"
+        el.Tag = name
+        M = make_mat_z(0.5 * (x0 + x1), 0.5 * (y0 + y1), z0, 0.0)
+        add_extruded_rect(f, body, el, x1 - x0, y1 - y0, z1 - z0, M)
+        add_pset(f, el, "Pset_DCM_Containment", {
+            "Aisle": aisle,
+            "Block": side,
+            "Component": "Roof",
+            "BottomElevation_mm": float(z0),
+            "TopElevation_mm": float(z1),
+        })
+        products.append(el)
 
-    # 2. Busway BW-1 (128 x 147), Z_c = 2900, Y offset from CT-1 by >= 800mm (clear > 300mm!)
-    #    Main spine along X=1200? Wait: X=1200 is 300mm from X=1500 sprinklers; keep spine at X=200!
-    bw_segs = [
-        ((0.0, 9900.0, 2900.0), (200.0, 9900.0, 2900.0)),
-        ((200.0, 2500.0, 2900.0), (200.0, 16500.0, 2900.0)),
-    ]
-    bw_row_ys = {"A": 2500.0, "B": 5500.0, "C": 9100.0, "D": 10900.0, "E": 13300.0, "F": 16500.0}
-    # Check Row F: 16500 has sprinkler! Put BW-1 for F at Y=16200 (16200+64=16264 < 16500-50, and 17100-341.5 - 16264 = 494.5mm > 300mm!)
-    bw_row_ys["F"] = 16200.0
-    # Check Row E: 13300 is 200mm from 13500; put at 13200 (13200+64=13264, 14000-341.5-13264 = 394.5mm > 300mm!)
-    bw_row_ys["E"] = 13200.0
-    # Adjust D: 10900 vs 11400 -> 11400-341.5 - (10900+64) = 94.5mm! Put D at 10700? No, 10500 has sprinkler! Put D at 12100? 12100 is > 11400+341.5+300+64 = 12105.5 -> 12200!
-    bw_row_ys["D"] = 12200.0
-    # Check C: 8400+341.5+300+64 = 9105.5 -> 9200!
-    bw_row_ys["C"] = 9200.0
-    # Check B: 6000-341.5-300-64 = 5294.5 -> 5200!
-    bw_row_ys["B"] = 5200.0
-    # Check A: 3000-341.5-300-64 = 2294.5 -> 2200!
-    bw_row_ys["A"] = 2200.0
-    bw_segs[1] = ((200.0, 2200.0, 2900.0), (200.0, 16200.0, 2900.0))
-    for rid, y_c in bw_row_ys.items():
-        x_end = row_ranges[rid][1]
-        bw_segs.append(((200.0, y_c, 2900.0), (x_end, y_c, 2900.0)))
+    for name, aisle, side, x0, x1, y0, y1, z0, z1 in CONTAINMENT_DOORS:
+        el = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcDoor", predefined_type="DOOR", name=name)
+        el.GlobalId = det_guid(f"Door:{name}")
+        el.ObjectType = "ContainmentDoor"
+        el.Tag = name
+        M = make_mat_z(0.5 * (x0 + x1), 0.5 * (y0 + y1), z0, 0.0)
+        add_extruded_rect(f, body, el, x1 - x0, y1 - y0, z1 - z0, M)
+        add_pset(f, el, "Pset_DCM_Containment", {
+            "Aisle": aisle,
+            "Block": side,
+            "Component": "EndDoor",
+            "BottomElevation_mm": float(z0),
+            "TopElevation_mm": float(z1),
+        })
+        products.append(el)
 
-    for i, (p1, p2) in enumerate(bw_segs, 1):
-        add_rect_segment(f, storey, body, "IfcCableCarrierSegment", "CONDUITSEGMENT", "Busway",
-                         f"BW-1-{i:02d}", p1, p2, 128.0, 147.0,
-                         psets={"Pset_DCM_Routing": {"Service": "Power", "Profile": "BW-1", "Tier_Z_mm": p1[2]}})
+    for tag, zone, hx, hy, def_z, z_top in SPRINKLERS:
+        el = ifcopenshell.api.run("root.create_entity", f, ifc_class="IfcFireSuppressionTerminal", predefined_type="SPRINKLER", name=tag)
+        el.GlobalId = det_guid(f"SPK:{tag}")
+        el.ObjectType = "SprinklerHead"
+        el.Tag = tag
+        M = make_mat_z(hx, hy, def_z, 0.0)
+        add_extruded_circle(f, body, el, 25.0, z_top - def_z, M)
+        add_pset(f, el, "Pset_DCM_Sprinkler", {
+            "Zone": zone,
+            "DeflectorElevation_mm": float(def_z),
+            "TopElevation_mm": float(z_top),
+            "RequiredClearanceBelow_mm": 460.0,
+            "ObstructionCheckDepth_mm": 450.0,
+        })
+        products.append(el)
 
-    # 3. Chilled Water Pipe CHW (Insulated OD = 168.3 mm)
-    #    Route under-floor at Z=-300 (Supply) and Z=-550 (Return) — completely clash-free with overhead sprinklers, racks, PDUs, and columns!
-    #    Wait: check columns go down to -900! So keep under-floor pipes clear of columns (8400..9000, 16200..16800, 24600..25200 at Y=8400..9000 and 16800..17400).
-    for svc, z_lvl in [("CHW_SUPPLY", -300.0), ("CHW_RETURN", -550.0)]:
-        chw_segs = [
-            ((0.0, 9900.0, z_lvl), (1200.0, 9900.0, z_lvl)),
-            ((1200.0, 600.0, z_lvl), (1200.0, 16200.0, z_lvl)),
-        ]
-        # Row headers (serving all 6 rows and all 18 in-row CRAHs)
-        chw_row_ys = {"A": 3000.0, "B": 6000.0, "C": 7800.0, "D": 11400.0, "E": 13800.0, "F": 16200.0}
-        for rid, y_c in chw_row_ys.items():
-            x_end = row_ranges[rid][1]
-            chw_segs.append(((1200.0, y_c, z_lvl), (x_end, y_c, z_lvl)))
-        # Perimeter CRAHs branch at Y=600 from X=1200 to X=25800
-        chw_segs.append(((1200.0, 600.0, z_lvl), (25800.0, 600.0, z_lvl)))
-        for i, (p1, p2) in enumerate(chw_segs, 1):
-            add_cylinder_element(f, storey, body, "IfcPipeSegment", "RIGIDSEGMENT", svc,
-                                 f"{svc}-{i:02d}", p1, p2, 168.3,
-                                 psets={"Pset_DCM_Routing": {"Service": svc, "NominalDN": 100, "BareOD_mm": 114.3, "InsulatedOD_mm": 168.3, "Tier_Z_mm": z_lvl}})
+    for name, svc, role, axis, shape, x0, x1, y0, y1, z0, z1, length_mm in ROUTES:
+        if svc == "CT-1":
+            ifc_cls, predef, obj_t = "IfcCableCarrierSegment", "CABLELADDERSEGMENT", "CableTray"
+            sys_name, zone = "Telecom", "UnderFloor"
+        elif svc == "BW-1":
+            ifc_cls, predef, obj_t = "IfcCableSegment", "BUSBARSEGMENT", "Busway"
+            sys_name, zone = "Power", "Overhead"
+        else:
+            ifc_cls, predef, obj_t = "IfcPipeSegment", "RIGIDSEGMENT", "CHWPipe"
+            sys_name, zone = "ChilledWater", "UnderFloor"
 
-    os.makedirs(os.path.dirname(os.path.abspath(OUT_PATH)), exist_ok=True)
-    f.write(OUT_PATH)
-    print(f"Wrote IFC4 model to {OUT_PATH} ({len(f.by_type('IfcProduct'))} products)")
+        el = ifcopenshell.api.run("root.create_entity", f, ifc_class=ifc_cls, predefined_type=predef, name=name)
+        el.GlobalId = det_guid(f"Route:{name}")
+        el.ObjectType = obj_t
+        el.Tag = name
+
+        M = make_mat_axis(axis, x0, x1, y0, y1, z0, z1)
+        if shape == "pipe":
+            r_ins = 0.5 * (z1 - z0)
+            add_extruded_circle(f, body, el, r_ins, length_mm, M)
+        else:
+            w_prof = (y1 - y0) if axis == "X" else (x1 - x0)
+            h_prof = z1 - z0
+            add_extruded_rect(f, body, el, w_prof, h_prof, length_mm, M)
+
+        props = {
+            "Service": svc,
+            "System": sys_name,
+            "Role": role,
+            "Axis": axis,
+            "ElevationZone": zone,
+            "BottomElevation_mm": float(z0),
+            "TopElevation_mm": float(z1),
+            "CenterElevation_mm": float(0.5 * (z0 + z1)),
+            "Length_mm": float(length_mm),
+            "Width_mm": float(683.0 if svc == "CT-1" else (128.0 if svc == "BW-1" else 168.3)),
+            "Height_mm": float(z1 - z0),
+        }
+        if svc == "CHW-1":
+            props["BareOD_mm"] = 114.3
+            props["InsulationThickness_mm"] = 27.0
+            props["InsulatedOD_mm"] = 168.3
+            props["MinCodeInsulation_mm"] = 25.4
+        add_pset(f, el, "Pset_DCM_Service", props)
+        products.append(el)
+        sys_members[svc].append(el)
+
+    ifcopenshell.api.run("spatial.assign_container", f, relating_structure=storey, products=products)
+
+    for svc, desc in [("CT-1", "Telecom Cable Tray System"), ("BW-1", "Power Busway System"), ("CHW-1", "Chilled Water Piping System")]:
+        sysobj = ifcopenshell.api.run("system.add_system", f, ifc_class="IfcDistributionSystem")
+        sysobj.GlobalId = det_guid(f"System:{svc}")
+        sysobj.Name = svc
+        sysobj.Description = desc
+        ifcopenshell.api.run("system.assign_system", f, products=sys_members[svc], system=sysobj)
+
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    if out_dir:
+        os.makedirs(out_dir, exist_ok=True)
+    f.write(out_path)
+
 
 if __name__ == "__main__":
-    build_model()
+    target = sys.argv[1] if len(sys.argv) > 1 else "output/model.ifc"
+    build_model(target)

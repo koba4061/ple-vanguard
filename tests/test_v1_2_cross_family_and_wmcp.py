@@ -218,20 +218,25 @@ def test_neon_xhigh_profile_vs_carbon_argon_high_clamping(
 ) -> None:
     assert vanguard.__version__ == "2.1.0"
 
-    neon = detect_profile("gemini-4-neon", "google-cloud/gemini-4-neon")
-    assert neon.family == "gemini"
-    assert neon.allow_xhigh is True
-    assert neon.default_effort == "xhigh"
-    assert neon.normalize_effort(None) == "xhigh"
-    assert neon.normalize_effort("xhigh") == "xhigh"
-    assert neon.normalize_effort("max") == "xhigh"
-    assert neon.normalize_effort("high") == "high"
-    assert neon.normalize_effort("medium") == "medium"
+    for xhigh_model in (
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-helium",
+    ):
+        prof_x = detect_profile(xhigh_model, f"google-cloud/{xhigh_model}")
+        assert prof_x.family == "gemini"
+        assert prof_x.allow_xhigh is True
+        assert prof_x.default_effort == "xhigh"
+        assert prof_x.default_max_output_tokens == 65536
+        assert prof_x.normalize_effort(None) == "xhigh"
+        assert prof_x.normalize_effort("xhigh") == "xhigh"
+        assert prof_x.normalize_effort("max") == "xhigh"
+        assert prof_x.normalize_effort("high") == "high"
+        assert prof_x.normalize_effort("medium") == "medium"
 
     for clamped_model in (
         "gemini-4-carbon",
         "gemini-4-argon",
-        "gemini-4-hydrogen",
         "gemini-3.8-flash",
         "gemini-3.5-flash-lite",
     ):
